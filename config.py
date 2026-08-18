@@ -22,6 +22,8 @@ class Settings:
     screenshots_dir: Path
     logs_dir: Path
     backups_dir: Path
+    backup_retention: int
+    competitor_aliases_path: Path
 
     @property
     def all_company_aliases(self) -> tuple[str, ...]:
@@ -61,6 +63,14 @@ def _parse_aliases(value: str) -> tuple[str, ...]:
     return tuple(part.strip() for part in normalized.split("\n") if part.strip())
 
 
+def _positive_int(value: str, default: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
 def load_settings(env_file: Path | None = None) -> Settings:
     load_dotenv(dotenv_path=env_file or BASE_DIR / ".env", override=False)
     return Settings(
@@ -79,5 +89,10 @@ def load_settings(env_file: Path | None = None) -> Settings:
         logs_dir=_resolve_project_path(os.getenv("LOGS_DIR", ""), BASE_DIR / "logs"),
         backups_dir=_resolve_project_path(
             os.getenv("BACKUPS_DIR", ""), BASE_DIR / "backups"
+        ),
+        backup_retention=_positive_int(os.getenv("BACKUP_RETENTION", "10"), 10),
+        competitor_aliases_path=_resolve_project_path(
+            os.getenv("COMPETITOR_ALIASES_PATH", ""),
+            BASE_DIR / "config" / "competitor_aliases.csv",
         ),
     )

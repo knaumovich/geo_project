@@ -83,6 +83,16 @@ def preserve_raw_response(
     return path
 
 
+def load_raw_response(task: GeoTask, raw_dir: Path) -> str | None:
+    path = raw_dir / f"{task.artifact_stem}.txt"
+    if not path.exists():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ArtifactError(f"Could not read preserved raw response {path}: {exc}") from exc
+
+
 def store_screenshot(
     task: GeoTask,
     original_name: str,
@@ -170,3 +180,14 @@ def append_problem(
     except OSError as exc:
         raise ArtifactError(f"Could not append to problem log {path}: {exc}") from exc
     return path
+
+
+def load_problem_rows(log_dir: Path) -> list[dict[str, str]]:
+    path = log_dir / "problems.csv"
+    if not path.exists():
+        return []
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            return list(csv.DictReader(handle))
+    except (OSError, UnicodeError, csv.Error) as exc:
+        raise ArtifactError(f"Could not read problem log {path}: {exc}") from exc

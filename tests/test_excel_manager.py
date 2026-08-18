@@ -5,7 +5,13 @@ from datetime import date
 import pytest
 from openpyxl import load_workbook
 
-from excel_manager import CompletedTaskError, ExcelManager, ResultUpdate
+from excel_manager import (
+    CompletedTaskError,
+    ExcelManager,
+    ResultUpdate,
+    WorkbookFingerprint,
+    WorkbookWriteError,
+)
 
 
 def _result(answer: str, screenshot: str = "") -> ResultUpdate:
@@ -100,3 +106,71 @@ def test_backup_is_readable(workbook_path, tmp_path):
     copied = load_workbook(backup)
     assert "02_AI_Test_Results" in copied.sheetnames
     copied.close()
+
+
+def test_backup_retention_keeps_only_newest_files(workbook_path, tmp_path):
+    manager = ExcelManager(workbook_path)
+    backup_dir = tmp_path / "backups"
+    manager.create_backup(backup_dir, retention=2)
+    manager.create_backup(backup_dir, retention=2)
+    manager.create_backup(backup_dir, retention=2)
+    backups = list(backup_dir.glob("*.xlsx"))
+    assert len(backups) == 2
+    for backup in backups:
+        copied = load_workbook(backup)
+        copied.close()
+
+
+def test_external_unrelated_change_is_preserved_before_save(workbook_path):
+    manager = ExcelManager(workbook_path)
+    task = manager.load_task_statuses()[0].task
+    opened_fingerprint = manager.fingerprint()
+
+    workbook = load_workbook(workbook_path)
+    workbook["03_Competitor_Ranking"]["B2"] = "External edit"
+    workbook.save(workbook_path)
+    workbook.close()
+
+    manager.update_task(task, _result("Saved after external change"), opened_fingerprint)
+    reopened = load_workbook(workbook_path)
+    assert reopened["03_Competitor_Ranking"]["B2"].value == "External edit"
+    assert reopened["02_AI_Test_Results"]["J2"].value == "Saved after external change"
+    reopened.close()
+
+
+def test_external_completion_of_target_slot_blocks_save(workbook_path):
+    manager = ExcelManager(workbook_path)
+    task = manager.load_task_statuses()[0].task
+    opened_fingerprint = manager.fingerprint()
+
+    workbook = load_workbook(workbook_path)
+    workbook["02_AI_Test_Results"]["J2"] = "Completed elsewhere"
+    workbook.save(workbook_path)
+    workbook.close()
+
+    with pytest.raises(CompletedTaskError):
+        manager.update_task(task, _result("Should not overwrite"), opened_fingerprint)
+
+
+def test_load_response_records_returns_separate_language_slots(workbook_path):
+    records = ExcelManager(workbook_path).load_response_records()
+    assert len(records) == 180
+    assert records[0].task.key == "GEO-Q01-CGPT-EN"
+    assert records[1].task.key == "GEO-Q01-CGPT-ZH"
+    assert records[0].completed is False
+
+
+def test_change_during_atomic_save_aborts_without_replacing_original(workbook_path, monkeypatch):
+    manager = ExcelManager(workbook_path)
+    task = manager.load_task_statuses()[0].task
+    first = manager.fingerprint()
+    changed = WorkbookFingerprint("different", first.size, first.modified_ns + 1)
+    fingerprints = iter([first, changed])
+    monkeypatch.setattr(manager, "fingerprint", lambda: next(fingerprints))
+
+    with pytest.raises(WorkbookWriteError, match="changed again"):
+        manager.update_task(task, _result("Must not replace"))
+
+    workbook = load_workbook(workbook_path)
+    assert workbook["02_AI_Test_Results"]["J2"].value is None
+    workbook.close()

@@ -7,6 +7,7 @@ from utils import (
     DuplicateArtifactError,
     UnsupportedScreenshotError,
     normalize_semicolon_list,
+    load_raw_response,
     preserve_raw_response,
     store_screenshot,
 )
@@ -33,6 +34,11 @@ def test_raw_response_is_exact_and_requires_confirmation_to_replace(tmp_path, ta
         preserve_raw_response(task, "Changed", tmp_path)
     preserve_raw_response(task, "Changed", tmp_path, allow_replace=True)
     assert path.read_text(encoding="utf-8") == "Changed"
+    assert load_raw_response(task, tmp_path) == "Changed"
+
+
+def test_load_raw_response_returns_none_when_not_staged(tmp_path, task):
+    assert load_raw_response(task, tmp_path) is None
 
 
 def test_screenshot_naming_and_validation(tmp_path, task):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -15,6 +16,7 @@ from zipfile import BadZipFile
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
+from quality_checks import ResponseRecord
 from task_manager import (
     LANGUAGE_ORDER,
     PLATFORM_CODE_TO_NAME,
@@ -69,6 +71,13 @@ class CompletedTaskError(WorkbookWriteError):
 
 
 @dataclass(frozen=True)
+class WorkbookFingerprint:
+    sha256: str
+    size: int
+    modified_ns: int
+
+
+@dataclass(frozen=True)
 class ResultUpdate:
     company_mentioned: str
     position: str
@@ -104,6 +113,17 @@ class ExcelManager:
             raise WorkbookError(
                 f"The workbook at {self.workbook_path} is unreadable or malformed: {exc}"
             ) from exc
+
+    def fingerprint(self) -> WorkbookFingerprint:
+        """Return a content-aware workbook version marker for conflict detection."""
+        if not self.workbook_path.exists():
+            raise WorkbookError(f"Workbook not found: {self.workbook_path}")
+        try:
+            stat = self.workbook_path.stat()
+            digest = hashlib.sha256(self.workbook_path.read_bytes()).hexdigest()
+        except (PermissionError, OSError) as exc:
+            raise WorkbookError(f"Could not fingerprint the workbook: {exc}") from exc
+        return WorkbookFingerprint(digest, stat.st_size, stat.st_mtime_ns)
 
     @staticmethod
     def _header_map(worksheet) -> dict[str, int]:
@@ -262,22 +282,143 @@ class ExcelManager:
         finally:
             workbook.close()
 
-    def create_backup(self, backups_dir: Path) -> Path:
+    def load_response_records(self) -> list[ResponseRecord]:
+        """Load all 180 response slots for read-only quality inspection."""
+        workbook = self._load()
+        try:
+            self._validate_loaded(workbook)
+            query_sheet = workbook[QUERY_SHEET]
+            results_sheet = workbook[RESULTS_SHEET]
+            qh = self._header_map(query_sheet)
+            rh = self._header_map(results_sheet)
+
+            queries: dict[str, dict[str, str]] = {}
+            for row in range(2, query_sheet.max_row + 1):
+                query_id_value = query_sheet.cell(row, qh["Query ID"]).value
+                if not _is_populated(query_id_value):
+                    continue
+                query_id = str(query_id_value).strip()
+                queries[query_id] = {
+                    "topic": str(query_sheet.cell(row, qh["Topic"]).value or ""),
+                    "EN": str(query_sheet.cell(row, qh["English Query"]).value or ""),
+                    "ZH": str(query_sheet.cell(row, qh["Chinese Query"]).value or ""),
+                }
+
+            result_rows: dict[tuple[str, str], int] = {}
+            for row in range(2, results_sheet.max_row + 1):
+                test_id = results_sheet.cell(row, rh["Test ID"]).value
+                if not _is_populated(test_id):
+                    continue
+                query_id = str(results_sheet.cell(row, rh["Query ID"]).value).strip()
+                platform = str(results_sheet.cell(row, rh["Platform"]).value).strip()
+                result_rows[(query_id, platform)] = row
+
+            records: list[ResponseRecord] = []
+            for query_id in EXPECTED_QUERY_IDS:
+                for platform in PLATFORM_ORDER:
+                    row = result_rows[(query_id, platform)]
+                    test_id = str(results_sheet.cell(row, rh["Test ID"]).value).strip()
+                    result_topic = str(results_sheet.cell(row, rh["Topic"]).value or "")
+                    notes = str(results_sheet.cell(row, rh["Notes"]).value or "")
+                    collection_date = results_sheet.cell(row, rh["Date"]).value
+                    for language in LANGUAGE_ORDER:
+                        task = GeoTask(
+                            test_id=test_id,
+                            query_id=query_id,
+                            topic=queries[query_id]["topic"],
+                            platform=platform,
+                            language=language,
+                            prompt=queries[query_id][language],
+                            excel_row=row,
+                        )
+                        records.append(
+                            ResponseRecord(
+                                task=task,
+                                result_topic=result_topic,
+                                collection_date=collection_date,
+                                company_mentioned=str(
+                                    results_sheet.cell(
+                                        row, rh[f"{language} Company Mentioned?"]
+                                    ).value
+                                    or ""
+                                ).strip(),
+                                position=str(
+                                    results_sheet.cell(row, rh[f"{language} Position"]).value
+                                    or ""
+                                ).strip(),
+                                competitors=str(
+                                    results_sheet.cell(row, rh[f"{language} Competitors"]).value
+                                    or ""
+                                ),
+                                citations=str(
+                                    results_sheet.cell(
+                                        row, rh[f"{language} Citations / Domains"]
+                                    ).value
+                                    or ""
+                                ),
+                                full_answer=str(
+                                    results_sheet.cell(row, rh[f"{language} Full Answer"]).value
+                                    or ""
+                                ),
+                                screenshot=str(
+                                    results_sheet.cell(row, rh[f"{language} Screenshot"]).value
+                                    or ""
+                                ),
+                                notes=notes,
+                            )
+                        )
+            return records
+        finally:
+            workbook.close()
+
+    def create_backup(self, backups_dir: Path, retention: int = 10) -> Path:
+        if retention < 1:
+            raise WorkbookWriteError("Backup retention must be at least 1.")
         backups_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S-%f")
         destination = backups_dir / f"{self.workbook_path.stem}-{timestamp}.xlsx"
         try:
+            source_digest = hashlib.sha256(self.workbook_path.read_bytes()).hexdigest()
             shutil.copy2(self.workbook_path, destination)
+            if hashlib.sha256(destination.read_bytes()).hexdigest() != source_digest:
+                destination.unlink(missing_ok=True)
+                raise WorkbookWriteError("Workbook backup verification failed.")
+            probe = load_workbook(destination, data_only=False)
+            try:
+                self._validate_loaded(probe)
+            finally:
+                probe.close()
         except (PermissionError, OSError) as exc:
             raise WorkbookWriteError(f"Could not create workbook backup: {exc}") from exc
+
+        candidates = sorted(
+            backups_dir.glob(f"{self.workbook_path.stem}-*.xlsx"),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+        for stale_backup in candidates[retention:]:
+            try:
+                stale_backup.unlink()
+                LOGGER.info("Pruned old workbook backup: %s", stale_backup)
+            except OSError as exc:
+                LOGGER.warning("Could not prune old backup %s: %s", stale_backup, exc)
         return destination
 
-    def update_task(self, task: GeoTask, update: ResultUpdate) -> None:
+    def update_task(
+        self,
+        task: GeoTask,
+        update: ResultUpdate,
+        expected_fingerprint: WorkbookFingerprint | None = None,
+    ) -> None:
         if not update.full_answer:
             raise WorkbookWriteError("The full response is empty and was not saved.")
         if update.company_mentioned not in {"Yes", "No"}:
             raise WorkbookWriteError("Company mentioned must be Yes or No.")
 
+        current_fingerprint = self.fingerprint()
+        changed_since_open = (
+            expected_fingerprint is not None and current_fingerprint != expected_fingerprint
+        )
         workbook = self._load()
         temp_path: Path | None = None
         try:
@@ -301,6 +442,13 @@ class ExcelManager:
             if _is_populated(sheet.cell(row, headers[full_answer_header]).value):
                 raise CompletedTaskError(
                     f"{task.key} already has a Full Answer. It was not overwritten."
+                )
+
+            if changed_since_open:
+                LOGGER.warning(
+                    "Workbook changed after task open; row identity and empty target slot "
+                    "were revalidated for %s before save.",
+                    task.key,
                 )
 
             values = {
@@ -336,6 +484,13 @@ class ExcelManager:
                 raise WorkbookWriteError(
                     f"Temporary workbook verification failed; original was preserved: {exc}"
                 ) from exc
+
+            latest_fingerprint = self.fingerprint()
+            if latest_fingerprint != current_fingerprint:
+                raise WorkbookWriteError(
+                    "The workbook changed again while this response was being saved. "
+                    "The original and the external changes were preserved; reload and retry."
+                )
 
             try:
                 os.replace(temp_path, self.workbook_path)
