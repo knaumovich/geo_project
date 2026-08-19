@@ -7,3 +7,6 @@ logs/
 backups/
 raw_responses/
 screenshots/
+raw_api_responses/
+data/GEO_API_Benchmark.xlsx
+exports/

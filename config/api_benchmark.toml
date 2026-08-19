@@ -1,0 +1,47 @@
+[run]
+profile = "free-tier"
+providers = ["Groq", "Gemini", "Zhipu AI"]
+languages = ["EN", "ZH"]
+replicates = 1
+max_requests = 180
+retry_base_seconds = 2
+retry_max_seconds = 30
+circuit_breaker_failures = 5
+
+[paths]
+source_workbook = "GEO_Project_Working_Template.xlsx"
+output_workbook = "data/GEO_API_Benchmark.xlsx"
+raw_dir = "raw_api_responses"
+log_dir = "logs/api_runs"
+
+[providers.groq]
+enabled = true
+model = "openai/gpt-oss-120b"
+api_key_env = "GROQ_API_KEY"
+base_url = "https://api.groq.com/openai/v1"
+search_mode = "none"
+timeout_seconds = 120
+max_attempts = 3
+max_output_tokens = 4096
+
+[providers.gemini]
+enabled = true
+model = "gemini-2.5-flash"
+api_key_env = "GEMINI_API_KEY"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+search_mode = "native"
+timeout_seconds = 120
+max_attempts = 3
+max_output_tokens = 4096
+
+[providers.zhipu_ai]
+enabled = true
+model = "glm-4.7-flash"
+api_key_env = "ZHIPUAI_API_KEY"
+base_url = "https://open.bigmodel.cn/api/paas/v4"
+search_mode = "none"
+timeout_seconds = 120
+max_attempts = 3
+thinking = "disabled"
+search_engine = "search_std"
+max_output_tokens = 4096

@@ -27,6 +27,9 @@ from utils import (
     project_relative_path,
     store_screenshot,
 )
+from api_benchmark.config import BenchmarkConfigError, load_benchmark_config
+from api_benchmark.planner import PlanningError, build_run_plan
+from api_benchmark.workbook import ApiWorkbook, ApiWorkbookError
 
 
 LOGGER = logging.getLogger("geo_monitor")
@@ -230,6 +233,128 @@ def _show_data_quality(manager: ExcelManager, settings: Settings) -> None:
         file_name="geo_quality_report.csv",
         mime="text/csv",
     )
+
+
+def _show_api_benchmark() -> None:
+    st.subheader("Automated API benchmark")
+    st.caption(
+        "Plan and inspect the separate API experiment. Live calls run from the CLI so "
+        "they remain resumable if the Streamlit page refreshes."
+    )
+    try:
+        config = load_benchmark_config()
+    except BenchmarkConfigError as exc:
+        st.error(str(exc))
+        return
+
+    query_options = [f"Q{number:02d}" for number in range(1, 31)]
+    selected_queries = st.multiselect(
+        "Queries", query_options, default=["Q01"], help="Start with a small pilot."
+    )
+    selected_providers = st.multiselect(
+        "Providers",
+        [provider.name for provider in config.providers],
+        default=[provider.name for provider in config.providers],
+    )
+    selected_languages = st.multiselect(
+        "Languages", list(config.languages), default=["EN"]
+    )
+    if not selected_queries or not selected_providers or not selected_languages:
+        st.info("Choose at least one query, provider, and language to build a plan.")
+        return
+
+    try:
+        plan = build_run_plan(
+            config,
+            run_id="DRY-RUN",
+            query_ids=set(selected_queries),
+            provider_names=set(selected_providers),
+            languages=set(selected_languages),
+        )
+    except PlanningError as exc:
+        st.error(str(exc))
+        return
+
+    count, source, output = st.columns(3)
+    count.metric("Planned API calls", plan.request_count)
+    source.metric("Queries", len(selected_queries))
+    output.metric("Result workbook", config.output_workbook.name)
+
+    st.markdown("**Provider configuration**")
+    provider_rows = []
+    missing_keys = []
+    for provider in config.providers:
+        if provider.name not in selected_providers:
+            continue
+        configured = bool(provider.api_key())
+        provider_rows.append(
+            {
+                "Provider": provider.name,
+                "Model": provider.model,
+                "Search mode": provider.search_mode,
+                "API key": "Configured" if configured else "Missing",
+            }
+        )
+        if not configured:
+            missing_keys.append(provider.api_key_env)
+    st.dataframe(provider_rows, hide_index=True, width="stretch")
+    if missing_keys:
+        st.warning(
+            "Add these variables to .env before a live run: " + ", ".join(missing_keys)
+        )
+
+    st.markdown("**Dry-run tasks**")
+    st.dataframe(
+        [
+            {
+                "Result ID": task.result_id,
+                "Query": task.query_id,
+                "Provider": task.provider,
+                "Language": task.language,
+                "Prompt SHA256": task.prompt_sha256,
+            }
+            for task in plan.tasks
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+
+    query_arg = ",".join(selected_queries)
+    provider_arg = ",".join(selected_providers)
+    language_arg = ",".join(selected_languages)
+    st.markdown("**Commands**")
+    st.code(
+        "python -m api_benchmark.cli plan "
+        f'--queries {query_arg} --providers "{provider_arg}" --languages {language_arg}',
+        language="bash",
+    )
+    st.code(
+        "python -m api_benchmark.cli run --confirm "
+        f'--queries {query_arg} --providers "{provider_arg}" --languages {language_arg}',
+        language="bash",
+    )
+    st.caption(
+        "The run command uses provider quota and can incur charges if free limits are exceeded. "
+        "The plan command never sends a request "
+        "or creates the API workbook."
+    )
+
+    ledger = ApiWorkbook(config.output_workbook)
+    try:
+        run_ids = ledger.list_runs()
+        if run_ids:
+            st.divider()
+            st.markdown("**Existing runs**")
+            selected_run = st.selectbox("Run ID", list(reversed(run_ids)))
+            st.json(ledger.status(selected_run))
+            st.code(
+                f"python -m api_benchmark.cli resume --run-id {selected_run} --confirm",
+                language="bash",
+            )
+        else:
+            st.info("No API run ledger exists yet. A confirmed CLI run creates it.")
+    except ApiWorkbookError as exc:
+        st.error(str(exc))
 
 
 def _load_normalizer(settings: Settings) -> CompetitorNormalizer:
@@ -525,12 +650,16 @@ def main() -> None:
         )
         st.stop()
 
-    _show_progress(calculate_progress(statuses))
     st.sidebar.caption(f"Workbook: {settings.workbook_path.name}")
     st.sidebar.caption(
         f"Backups: {settings.backups_dir} (keep newest {settings.backup_retention})"
     )
-    view = st.sidebar.radio("View", ["Collector", "Data quality"])
+    view = st.sidebar.radio("View", ["Collector", "Data quality", "API benchmark"])
+    if view == "API benchmark":
+        _show_api_benchmark()
+        return
+
+    _show_progress(calculate_progress(statuses))
     if view == "Data quality":
         _show_data_quality(manager, settings)
         return
