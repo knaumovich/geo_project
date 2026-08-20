@@ -38,20 +38,25 @@ def task(provider: str) -> BenchmarkTask:
 
 
 class FakeResponse:
-    def __init__(self, raw, status_code=200):
+    def __init__(self, raw, status_code=200, headers=None):
         self.raw = raw
         self.status_code = status_code
+        self.headers = headers or {}
 
     def json(self):
         return self.raw
 
 
 class FakeAsyncClient:
-    def __init__(self, raw, status_code=200):
-        self.response = FakeResponse(raw, status_code)
+    def __init__(self, raw, status_code=200, headers=None):
+        self.response = FakeResponse(raw, status_code, headers)
         self.calls = []
 
     async def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.response
+
+    async def get(self, url, **kwargs):
         self.calls.append((url, kwargs))
         return self.response
 
@@ -198,6 +203,49 @@ def test_http_quota_error_is_classified_as_non_retryable_billing():
     assert caught.value.retryable is False
 
 
+def test_groq_tpm_limit_with_billing_url_remains_retryable_rate_limit():
+    client = FakeAsyncClient(
+        {
+            "error": {
+                "message": (
+                    "Rate limit reached for model `openai/gpt-oss-120b` on tokens "
+                    "per minute. Please try again in 16.62s. Need more tokens? "
+                    "Upgrade at https://console.groq.com/settings/billing"
+                ),
+                "type": "tokens",
+                "code": "rate_limit_exceeded",
+            }
+        },
+        status_code=429,
+    )
+    provider = GroqProvider(
+        provider_config("Groq", model="openai/gpt-oss-120b"), client=client
+    )
+
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(provider.ask(task("Groq")))
+
+    assert caught.value.error_class == "rate_limit"
+    assert caught.value.retryable is True
+    assert caught.value.retry_after_seconds == 16.62
+
+
+def test_retry_after_header_is_preserved_for_rate_limit():
+    client = FakeAsyncClient(
+        {"error": {"message": "Rate limit reached"}},
+        status_code=429,
+        headers={"retry-after": "12.5"},
+    )
+    provider = GroqProvider(
+        provider_config("Groq", model="openai/gpt-oss-120b"), client=client
+    )
+
+    with pytest.raises(ProviderError) as caught:
+        asyncio.run(provider.ask(task("Groq")))
+
+    assert caught.value.retry_after_seconds == 12.5
+
+
 @pytest.mark.parametrize(
     ("status", "payload", "error_class"),
     [
@@ -223,3 +271,27 @@ def test_actionable_configuration_errors_are_not_retried(status, payload, error_
 
     assert caught.value.error_class == error_class
     assert caught.value.retryable is False
+    assert caught.value.response_body == payload
+
+
+def test_non_generation_connectivity_checks(monkeypatch):
+    monkeypatch.setenv("TEST_KEY", "secret")
+    groq = GroqProvider(
+        provider_config("Groq", model="openai/gpt-oss-120b"),
+        client=FakeAsyncClient({"data": [{"id": "openai/gpt-oss-120b"}]}),
+    )
+    gemini = GeminiProvider(
+        provider_config("Gemini", model="gemini-2.5-flash"),
+        client=FakeAsyncClient({"name": "models/gemini-2.5-flash"}),
+    )
+    zhipu = ZhipuAIProvider(
+        provider_config("Zhipu AI", model="glm-4.7-flash"),
+        client=FakeAsyncClient({"usage": {"prompt_tokens": 2}}),
+    )
+
+    assert asyncio.run(groq.check_connectivity()).status == "ready"
+    assert asyncio.run(gemini.check_connectivity()).status == "ready"
+    assert asyncio.run(zhipu.check_connectivity()).status == "ready"
+    assert groq.client.calls[0][0].endswith("/models")
+    assert gemini.client.calls[0][0].endswith("/models/gemini-2.5-flash")
+    assert zhipu.client.calls[0][0].endswith("/tokenizer")

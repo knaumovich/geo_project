@@ -83,6 +83,14 @@ class ProviderResponse:
 
 
 @dataclass(frozen=True)
+class ConnectivityResult:
+    provider: str
+    model: str
+    status: str
+    detail: str
+
+
+@dataclass(frozen=True)
 class AttemptRecord:
     attempt_id: str
     run_id: str
@@ -133,6 +141,9 @@ class ResultRecord:
     response_path: str
     answer_path: str
     response_sha256: str
+    review_method: str = ""
+    review_confidence: str = ""
+    review_evidence_path: str = ""
 
 
 def jsonable_dataclass(value: Any) -> dict[str, Any]:

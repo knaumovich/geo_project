@@ -12,10 +12,18 @@ class RetryPolicy:
     base_seconds: float = 2.0
     max_seconds: float = 30.0
 
-    def delay(self, failed_attempt: int, random_value: float | None = None) -> float:
+    def delay(
+        self,
+        failed_attempt: int,
+        random_value: float | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> float:
         jitter = random.random() if random_value is None else random_value
         exponential = self.base_seconds * (2 ** max(0, failed_attempt - 1))
-        return min(self.max_seconds, exponential) * (0.75 + 0.5 * jitter)
+        calculated = min(self.max_seconds, exponential) * (0.75 + 0.5 * jitter)
+        if retry_after_seconds is None:
+            return calculated
+        return max(calculated, max(0.0, retry_after_seconds))
 
 
 class CircuitBreaker:

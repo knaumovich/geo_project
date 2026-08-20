@@ -32,6 +32,7 @@ MANIFEST_HEADERS = [
     "Replicates", "Planned Requests", "Completed Results", "Failed Attempts",
     "Uncertain Attempts", "Status", "Updated At UTC",
 ]
+MANIFEST_OPTIONAL_HEADERS = ["Task Matrix JSON"]
 RESULT_HEADERS = [
     "Run ID", "Result ID", "Query ID", "Topic", "Provider", "Provider Code",
     "Model", "Search Mode", "Language", "Replicate", "Prompt",
@@ -40,6 +41,13 @@ RESULT_HEADERS = [
     "Completed At UTC", "Latency MS", "Provider Request ID", "Finish Reason",
     "Input Tokens", "Output Tokens", "Total Tokens", "Request Path",
     "Response Path", "Answer Path", "Response SHA256",
+]
+RESULT_OPTIONAL_HEADERS = [
+    "Review Method",
+    "Review Confidence",
+    "Review Evidence Path",
+    "Review Notes",
+    "Reviewed At UTC",
 ]
 ATTEMPT_HEADERS = [
     "Attempt ID", "Run ID", "Result ID", "Attempt Number", "Started At UTC",
@@ -82,8 +90,8 @@ class ApiWorkbook:
         workbook.remove(default)
         for title, headers in (
             (SNAPSHOT_SHEET, SNAPSHOT_HEADERS),
-            (MANIFEST_SHEET, MANIFEST_HEADERS),
-            (RESULTS_SHEET, RESULT_HEADERS),
+            (MANIFEST_SHEET, MANIFEST_HEADERS + MANIFEST_OPTIONAL_HEADERS),
+            (RESULTS_SHEET, RESULT_HEADERS + RESULT_OPTIONAL_HEADERS),
             (ATTEMPTS_SHEET, ATTEMPT_HEADERS),
         ):
             sheet = workbook.create_sheet(title)
@@ -114,6 +122,21 @@ class ApiWorkbook:
                 raise ApiWorkbookError(
                     f"{name} is missing columns: {', '.join(missing_headers)}"
                 )
+
+    def _ensure_current_schema(self, workbook) -> None:
+        for sheet_name, optional_headers in (
+            (MANIFEST_SHEET, MANIFEST_OPTIONAL_HEADERS),
+            (RESULTS_SHEET, RESULT_OPTIONAL_HEADERS),
+        ):
+            sheet = workbook[sheet_name]
+            existing = _header_map(sheet)
+            for header in optional_headers:
+                if header in existing:
+                    continue
+                cell = sheet.cell(1, sheet.max_column + 1, header)
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="1F4E78")
+            sheet.auto_filter.ref = f"A1:{sheet.cell(1, sheet.max_column).coordinate}"
 
     def _load(self):
         if not self.path.exists():
@@ -158,6 +181,7 @@ class ApiWorkbook:
     def prepare_run(self, plan: RunPlan, providers: tuple[ProviderConfig, ...]) -> None:
         workbook = self._load() if self.path.exists() else self._new_workbook()
         try:
+            self._ensure_current_schema(workbook)
             selected_provider_names = {task.provider for task in plan.tasks}
             providers = tuple(
                 provider for provider in providers
@@ -189,6 +213,9 @@ class ApiWorkbook:
                 stored_replicates = int(
                     manifests.cell(existing_row, mh["Replicates"]).value or 0
                 )
+                stored_task_matrix = str(
+                    manifests.cell(existing_row, mh["Task Matrix JSON"]).value or ""
+                )
                 expected_providers = json.dumps(
                     [
                         {
@@ -212,6 +239,10 @@ class ApiWorkbook:
                     != "; ".join(sorted({task.language for task in plan.tasks}))
                     or stored_replicates
                     != max((task.replicate for task in plan.tasks), default=1)
+                    or (
+                        stored_task_matrix
+                        and stored_task_matrix != self._task_matrix_json(plan)
+                    )
                 ):
                     raise ApiWorkbookError(
                         "The existing run manifest does not match this plan; use its original source/config."
@@ -242,25 +273,26 @@ class ApiWorkbook:
                 ensure_ascii=False,
                 sort_keys=True,
             )
-            manifests.append(
-                [
-                    plan.run_id,
-                    plan.profile,
-                    _excel_value(plan.created_at),
-                    plan.source_workbook,
-                    plan.source_workbook_sha256,
-                    provider_json,
-                    "; ".join(sorted({task.language for task in plan.tasks})),
-                    "; ".join(sorted({task.query_id for task in plan.tasks})),
-                    max((task.replicate for task in plan.tasks), default=1),
-                    plan.request_count,
-                    0,
-                    0,
-                    0,
-                    "planned",
-                    _excel_value(datetime.now(timezone.utc)),
-                ]
-            )
+            manifest_values = {
+                "Run ID": plan.run_id,
+                "Profile": plan.profile,
+                "Created At UTC": _excel_value(plan.created_at),
+                "Source Workbook": plan.source_workbook,
+                "Source Workbook SHA256": plan.source_workbook_sha256,
+                "Providers JSON": provider_json,
+                "Languages": "; ".join(sorted({task.language for task in plan.tasks})),
+                "Selected Query IDs": "; ".join(sorted({task.query_id for task in plan.tasks})),
+                "Replicates": max((task.replicate for task in plan.tasks), default=1),
+                "Planned Requests": plan.request_count,
+                "Completed Results": 0,
+                "Failed Attempts": 0,
+                "Uncertain Attempts": 0,
+                "Status": "planned",
+                "Updated At UTC": _excel_value(datetime.now(timezone.utc)),
+                "Task Matrix JSON": self._task_matrix_json(plan),
+            }
+            current_headers = [cell.value for cell in manifests[1] if cell.value]
+            manifests.append([manifest_values.get(str(header)) for header in current_headers])
             self._safe_save(workbook)
         finally:
             workbook.close()
@@ -270,8 +302,14 @@ class ApiWorkbook:
     ) -> None:
         workbook = self._load()
         try:
+            self._ensure_current_schema(workbook)
             sheet = workbook[sheet_name]
-            sheet.append([_excel_value(values.get(header)) for header in headers])
+            current_headers = [
+                str(cell.value) for cell in sheet[1] if cell.value is not None
+            ]
+            sheet.append(
+                [_excel_value(values.get(header)) for header in current_headers]
+            )
             self._safe_save(workbook)
         finally:
             workbook.close()
@@ -332,8 +370,274 @@ class ApiWorkbook:
             "Response Path": record.response_path,
             "Answer Path": record.answer_path,
             "Response SHA256": record.response_sha256,
+            "Review Method": record.review_method,
+            "Review Confidence": record.review_confidence,
+            "Review Evidence Path": record.review_evidence_path,
         }
-        self._append_record(RESULTS_SHEET, RESULT_HEADERS, values)
+        self._append_record(
+            RESULTS_SHEET, RESULT_HEADERS + RESULT_OPTIONAL_HEADERS, values
+        )
+
+    @staticmethod
+    def _task_key(query_id: str, provider: str, language: str, replicate: int) -> str:
+        return f"{query_id}|{provider}|{language}|{replicate}"
+
+    def _task_matrix_json(self, plan: RunPlan) -> str:
+        return json.dumps(
+            [
+                self._task_key(
+                    task.query_id, task.provider, task.language, task.replicate
+                )
+                for task in plan.tasks
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    def completed_task_keys(self, run_id: str) -> set[str]:
+        return {
+            self._task_key(
+                str(row["Query ID"]),
+                str(row["Provider"]),
+                str(row["Language"]),
+                int(row["Replicate"] or 1),
+            )
+            for row in self.result_rows(run_id)
+        }
+
+    def task_matrix(self, run_id: str) -> tuple[str, ...]:
+        workbook = self._load()
+        try:
+            sheet = workbook[MANIFEST_SHEET]
+            headers = _header_map(sheet)
+            if "Task Matrix JSON" not in headers:
+                return ()
+            for row in range(2, sheet.max_row + 1):
+                if str(sheet.cell(row, headers["Run ID"]).value or "") != run_id:
+                    continue
+                raw = str(sheet.cell(row, headers["Task Matrix JSON"]).value or "")
+                if not raw:
+                    return ()
+                try:
+                    values = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise ApiWorkbookError(f"Run {run_id} has malformed task matrix.") from exc
+                return tuple(str(value) for value in values)
+            raise ApiWorkbookError(f"Run manifest not found: {run_id}")
+        finally:
+            workbook.close()
+
+    def result_rows(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        workbook = self._load()
+        try:
+            sheet = workbook[RESULTS_SHEET]
+            headers = _header_map(sheet)
+            ordered_headers = RESULT_HEADERS + RESULT_OPTIONAL_HEADERS
+            rows: list[dict[str, Any]] = []
+            for row_number in range(2, sheet.max_row + 1):
+                row_run_id = str(sheet.cell(row_number, headers["Run ID"]).value or "")
+                if run_id is not None and row_run_id != run_id:
+                    continue
+                rows.append(
+                    {
+                        header: sheet.cell(row_number, headers[header]).value
+                        if header in headers else None
+                        for header in ordered_headers
+                    }
+                )
+            return rows
+        finally:
+            workbook.close()
+
+    def attempt_rows(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        workbook = self._load()
+        try:
+            sheet = workbook[ATTEMPTS_SHEET]
+            headers = _header_map(sheet)
+            rows: list[dict[str, Any]] = []
+            for row_number in range(2, sheet.max_row + 1):
+                row_run_id = str(sheet.cell(row_number, headers["Run ID"]).value or "")
+                if run_id is not None and row_run_id != run_id:
+                    continue
+                rows.append(
+                    {
+                        header: sheet.cell(row_number, headers[header]).value
+                        for header in ATTEMPT_HEADERS
+                    }
+                )
+            return rows
+        finally:
+            workbook.close()
+
+    def update_result_review(
+        self,
+        run_id: str,
+        result_id: str,
+        *,
+        company_mentioned: str,
+        position: str,
+        competitors: str,
+        citations: str,
+        citation_domains: str,
+        notes: str,
+    ) -> None:
+        if company_mentioned not in {"Yes", "No"}:
+            raise ApiWorkbookError("Company Mentioned? must be Yes or No.")
+        if company_mentioned == "No" and position != "N/A":
+            raise ApiWorkbookError("Position must be N/A when the company is not mentioned.")
+        workbook = self._load()
+        try:
+            self._ensure_current_schema(workbook)
+            sheet = workbook[RESULTS_SHEET]
+            headers = _header_map(sheet)
+            row_number = next(
+                (
+                    row
+                    for row in range(2, sheet.max_row + 1)
+                    if str(sheet.cell(row, headers["Run ID"]).value or "") == run_id
+                    and str(sheet.cell(row, headers["Result ID"]).value or "") == result_id
+                ),
+                None,
+            )
+            if row_number is None:
+                raise ApiWorkbookError(f"API result not found: {run_id} / {result_id}")
+            updates = {
+                "Company Mentioned?": company_mentioned,
+                "Position": position,
+                "Competitors": competitors,
+                "Citations": citations,
+                "Citation Domains": citation_domains,
+                "Review Status": "reviewed",
+                "Review Notes": notes,
+                "Reviewed At UTC": _excel_value(datetime.now(timezone.utc)),
+            }
+            for header, value in updates.items():
+                sheet.cell(row_number, headers[header]).value = value
+            self._safe_save(workbook)
+        finally:
+            workbook.close()
+
+    def update_automated_review(
+        self,
+        run_id: str,
+        result_id: str,
+        *,
+        company_mentioned: str,
+        position: str,
+        competitors: str,
+        citations: str,
+        citation_domains: str,
+        review_status: str,
+        review_method: str,
+        review_confidence: str,
+        review_evidence_path: str,
+    ) -> None:
+        """Attach a first deterministic review without altering answer evidence."""
+        if company_mentioned not in {"Yes", "No"}:
+            raise ApiWorkbookError("Company Mentioned? must be Yes or No.")
+        if company_mentioned == "No" and position != "N/A":
+            raise ApiWorkbookError("Position must be N/A when the company is not mentioned.")
+        if review_status not in {"auto_reviewed", "needs_review"}:
+            raise ApiWorkbookError("Automated review status is invalid.")
+        if review_confidence not in {"high", "medium", "low"}:
+            raise ApiWorkbookError("Automated review confidence is invalid.")
+        workbook = self._load()
+        try:
+            self._ensure_current_schema(workbook)
+            sheet = workbook[RESULTS_SHEET]
+            headers = _header_map(sheet)
+            row_number = next(
+                (
+                    row
+                    for row in range(2, sheet.max_row + 1)
+                    if str(sheet.cell(row, headers["Run ID"]).value or "") == run_id
+                    and str(sheet.cell(row, headers["Result ID"]).value or "") == result_id
+                ),
+                None,
+            )
+            if row_number is None:
+                raise ApiWorkbookError(f"API result not found: {run_id} / {result_id}")
+            existing_method = str(
+                sheet.cell(row_number, headers["Review Method"]).value or ""
+            ).strip()
+            existing_status = str(
+                sheet.cell(row_number, headers["Review Status"]).value or ""
+            ).strip()
+            if existing_method or existing_status == "reviewed":
+                raise ApiWorkbookError(
+                    f"Review already exists and was not overwritten: {result_id}"
+                )
+            updates = {
+                "Company Mentioned?": company_mentioned,
+                "Position": position,
+                "Competitors": competitors,
+                "Citations": citations,
+                "Citation Domains": citation_domains,
+                "Review Status": review_status,
+                "Review Method": review_method,
+                "Review Confidence": review_confidence,
+                "Review Evidence Path": review_evidence_path,
+            }
+            for header, value in updates.items():
+                sheet.cell(row_number, headers[header]).value = value
+            self._safe_save(workbook)
+        finally:
+            workbook.close()
+
+    def review_progress(self, run_id: str) -> dict[str, int]:
+        rows = self.result_rows(run_id)
+        human_reviewed = sum(
+            str(row.get("Review Status") or "") == "reviewed" for row in rows
+        )
+        auto_reviewed = sum(
+            str(row.get("Review Status") or "") == "auto_reviewed" for row in rows
+        )
+        needs_review = len(rows) - human_reviewed - auto_reviewed
+        return {
+            "collected": len(rows),
+            "reviewed": human_reviewed + auto_reviewed,
+            "human_reviewed": human_reviewed,
+            "auto_reviewed": auto_reviewed,
+            "needs_review": needs_review,
+            # Retained for older CLI/UI consumers.
+            "pending": needs_review,
+        }
+
+    def provider_progress(self, run_id: str) -> dict[str, dict[str, int]]:
+        providers = sorted(self.run_selection(run_id)["providers"])
+        matrix = self.task_matrix(run_id)
+        status = self.status(run_id)
+        planned: dict[str, int] = {provider: 0 for provider in providers}
+        if matrix:
+            for key in matrix:
+                parts = key.split("|")
+                if len(parts) == 4 and parts[1] in planned:
+                    planned[parts[1]] += 1
+        elif providers:
+            per_provider = int(status["planned"]) // len(providers)
+            planned = {provider: per_provider for provider in providers}
+        completed = {provider: 0 for provider in providers}
+        for row in self.result_rows(run_id):
+            provider = str(row.get("Provider") or "")
+            if provider in completed:
+                completed[provider] += 1
+        failed = {provider: 0 for provider in providers}
+        for row in self.attempt_rows(run_id):
+            provider = str(row.get("Provider") or "")
+            if provider in failed and str(row.get("Status") or "") != "succeeded":
+                failed[provider] += 1
+        return {
+            provider: {
+                "planned": planned[provider],
+                "completed": completed[provider],
+                "failed_attempts": failed[provider],
+            }
+            for provider in providers
+        }
 
     def completed_result_ids(self, run_id: str) -> set[str]:
         if not self.path.exists():
@@ -435,6 +739,48 @@ class ApiWorkbook:
         finally:
             workbook.close()
 
+    def query_snapshot(self, run_id: str) -> dict[str, dict[str, str]]:
+        workbook = self._load()
+        try:
+            sheet = workbook[SNAPSHOT_SHEET]
+            headers = _header_map(sheet)
+            return {
+                str(sheet.cell(row, headers["Query ID"]).value): {
+                    "topic": str(sheet.cell(row, headers["Topic"]).value or ""),
+                    "EN": str(sheet.cell(row, headers["English Query"]).value or ""),
+                    "ZH": str(sheet.cell(row, headers["Chinese Query"]).value or ""),
+                }
+                for row in range(2, sheet.max_row + 1)
+                if str(sheet.cell(row, headers["Run ID"]).value or "") == run_id
+            }
+        finally:
+            workbook.close()
+
+    def manifest_provider_configs(self, run_id: str) -> dict[str, dict[str, Any]]:
+        workbook = self._load()
+        try:
+            sheet = workbook[MANIFEST_SHEET]
+            headers = _header_map(sheet)
+            for row in range(2, sheet.max_row + 1):
+                if str(sheet.cell(row, headers["Run ID"]).value or "") != run_id:
+                    continue
+                try:
+                    values = json.loads(
+                        str(sheet.cell(row, headers["Providers JSON"]).value or "[]")
+                    )
+                except json.JSONDecodeError as exc:
+                    raise ApiWorkbookError(
+                        f"Run {run_id} has malformed provider configuration."
+                    ) from exc
+                return {
+                    str(item["name"]): item
+                    for item in values
+                    if isinstance(item, dict) and item.get("name")
+                }
+            raise ApiWorkbookError(f"Run manifest not found: {run_id}")
+        finally:
+            workbook.close()
+
     def update_manifest(self, run_id: str, status: str) -> dict[str, int | str]:
         workbook = self._load()
         try:
@@ -520,8 +866,11 @@ class ApiWorkbook:
         try:
             sheet = workbook[RESULTS_SHEET]
             headers = _header_map(sheet)
+            export_headers = RESULT_HEADERS + [
+                header for header in RESULT_OPTIONAL_HEADERS if header in headers
+            ]
             rows = [
-                [sheet.cell(row, headers[header]).value for header in RESULT_HEADERS]
+                [sheet.cell(row, headers[header]).value for header in export_headers]
                 for row in range(2, sheet.max_row + 1)
                 if str(sheet.cell(row, headers["Run ID"]).value or "") == run_id
             ]
@@ -533,7 +882,7 @@ class ApiWorkbook:
             try:
                 with os.fdopen(descriptor, "w", encoding="utf-8-sig", newline="") as handle:
                     writer = csv.writer(handle)
-                    writer.writerow(RESULT_HEADERS)
+                    writer.writerow(export_headers)
                     writer.writerows(rows)
                     handle.flush()
                     os.fsync(handle.fileno())

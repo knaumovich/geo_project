@@ -8,8 +8,14 @@ import httpx
 
 from ..citations import extract_citation_urls
 from ..config import ProviderConfig
-from ..models import BenchmarkTask, ProviderResponse
-from .base import Provider, answer_from_chat_completion, classify_exception, post_json
+from ..models import BenchmarkTask, ConnectivityResult, ProviderResponse
+from .base import (
+    Provider,
+    answer_from_chat_completion,
+    classify_exception,
+    connectivity_failure,
+    post_json,
+)
 
 
 class ZhipuAIProvider(Provider):
@@ -38,6 +44,37 @@ class ZhipuAIProvider(Provider):
                 web_search["search_engine"] = str(engine)
             payload["tools"] = [{"type": "web_search", "web_search": web_search}]
         return payload
+
+    async def check_connectivity(self) -> ConnectivityResult:
+        try:
+            await post_json(
+                self.client,
+                f"{self.config.base_url.rstrip('/')}/tokenizer",
+                {
+                    "model": self.config.model,
+                    "messages": [{"role": "user", "content": "connectivity check"}],
+                },
+                {
+                    "Authorization": f"Bearer {self.config.api_key()}",
+                    "Content-Type": "application/json",
+                },
+            )
+            return ConnectivityResult(
+                self.name,
+                self.config.model,
+                "ready",
+                "Credentials and model tokenizer are available; no answer was generated.",
+            )
+        except Exception as exc:
+            error = classify_exception(exc)
+            if error.error_class == "invalid_request":
+                return ConnectivityResult(
+                    self.name,
+                    self.config.model,
+                    "unverified",
+                    "Credentials reached Zhipu, but its tokenizer could not verify this chat model.",
+                )
+            return connectivity_failure(self.name, self.config.model, error)
 
     async def ask(self, task: BenchmarkTask) -> ProviderResponse:
         try:

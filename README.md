@@ -101,6 +101,13 @@ Matching is Unicode-normalized and case-insensitive. Unknown names are preserved
 
 Do not add fuzzy or guessed mappings. Add only aliases that have been manually confirmed to represent the same company.
 
+The same file is the allow-list used by automated API review. In simple terms,
+each row says “when this exact spelling appears, store this standard competitor
+name.” Add separate rows for abbreviations, English names, Chinese names, and other
+confirmed spellings. Include the canonical spelling as its own alias if it may appear
+in an answer. An empty file is safe, but every API result will remain in the human
+competitor-review queue.
+
 ## Automated API benchmark
 
 The API engine is deliberately isolated from the consumer-UI benchmark:
@@ -109,10 +116,38 @@ The API engine is deliberately isolated from the consumer-UI benchmark:
 - API results go to `data/GEO_API_Benchmark.xlsx`, never `02_AI_Test_Results`;
 - requests, raw provider responses, and answer text are preserved under
   `raw_api_responses/<run-id>/<provider>/`;
+- provider HTTP error bodies are preserved as redacted, immutable JSON artifacts;
 - the Excel run manifest and result rows provide restart/resume state;
 - credentials are read only from environment variables and are redacted from artifacts;
 - SDK retries are disabled; the runner records and controls its own bounded retries;
 - ambiguous timeouts are not retried automatically, including after restart.
+- per-provider request ceilings must be explicitly overridden before a larger run.
+
+### Streamlit API controls
+
+The complete API workflow can be run without a console. Start Streamlit, choose
+`API benchmark` in the sidebar, and then:
+
+1. select queries, providers, and languages;
+2. inspect the exact dry-run task table and provider settings;
+3. optionally click `Check selected provider connectivity`;
+4. confirm the displayed live request count;
+5. click `Start API benchmark`;
+6. follow workbook-derived progress and background output in the job panel;
+7. use the existing-run controls to resume, clone remaining tasks, run deterministic
+   review, inspect diagnostics, and complete the human-review queue.
+
+Live work runs in a detached local process, so a Streamlit widget rerun or browser
+refresh does not cancel it. Only one API operation can run at a time. The small
+`logs/api_runs/ui_job.json` file stores process metadata such as PID, action, and log
+path; it does not store benchmark progress or credentials. Excel remains the source
+of truth. Job output is written under `logs/api_runs/` and displayed in the UI.
+
+The UI shows only whether each API key is configured. Key values remain in `.env`
+and are never rendered. Starting or resuming live calls requires an explicit quota
+confirmation, and exceeding a configured provider ceiling requires a second explicit
+confirmation. There is intentionally no force-stop button because terminating a
+request mid-flight can leave its delivery status uncertain.
 
 The default `free-tier` profile lives in `config/api_benchmark.toml`. Review the
 model names, search modes, output-token limits, and paths before the first live run.
@@ -150,16 +185,32 @@ ZHIPUAI_API_KEY=...
 
 `TARGET_COMPANY`/`COMPANY_ALIASES` must also be configured. The live runner refuses
 to start without them because otherwise every automatic mention flag would be wrong.
+Set `enabled = false` in a provider's TOML section to remove it from default plans
+without deleting its configuration.
 
 ### Safe pilot sequence
 
-All planning and preflight commands are free of provider requests. First inspect a
+The Streamlit controls above are the recommended workflow. The commands below remain
+available as a recovery and automation fallback.
+
+Normal planning and preflight commands do not contact providers. First inspect a
 three-call Q01 English canary:
 
 ```bash
 python -m api_benchmark.cli plan --queries Q01 --languages EN
 python -m api_benchmark.cli preflight --queries Q01 --languages EN
 ```
+
+Optionally validate credentials, region, and model access before generation:
+
+```bash
+python -m api_benchmark.cli preflight --check-connectivity \
+  --queries Q01 --languages EN
+```
+
+This contacts non-generation provider endpoints. Groq and Gemini check their model
+catalog endpoints; Zhipu uses its tokenizer endpoint and does not generate an answer.
+No benchmark workbook rows or response artifacts are created.
 
 After checking the exact prompts, models, search modes, key presence, and expected
 count, explicitly authorize the three API calls:
@@ -187,9 +238,32 @@ in the manifest:
 
 ```bash
 python -m api_benchmark.cli status --run-id <run-id>
+python -m api_benchmark.cli attempts --run-id <run-id> --failed-only
+python -m api_benchmark.cli diagnose --run-id <run-id>
 python -m api_benchmark.cli resume --run-id <run-id> --confirm
 python -m api_benchmark.cli export --run-id <run-id> --output exports/<run-id>.csv
+python -m api_benchmark.cli quality --run-id <run-id> \
+  --output exports/<run-id>-quality.csv
+python -m api_benchmark.cli review-auto --run-id <run-id>
 ```
+
+`review-auto` never calls a provider. It adds deterministic review to older pending
+results that do not already have automated or human review, and it is safe to run
+again because existing reviews are skipped rather than overwritten.
+
+If a model or other configuration changed, do not mutate the original run. Clone
+only its eligible incomplete tasks into a new run. This dry-runs by default:
+
+```bash
+python -m api_benchmark.cli clone-failed \
+  --from-run <old-run-id> --new-run-id <new-run-id>
+python -m api_benchmark.cli clone-failed --confirm \
+  --from-run <old-run-id> --new-run-id <new-run-id>
+```
+
+Successful tasks are excluded, so a successful Zhipu result is not requested again
+just because Groq or Gemini failed. Uncertain requests remain quarantined unless
+`--include-uncertain` is provided explicitly.
 
 If an attempt has an ambiguous timeout, normal resume leaves it quarantined. After
 checking the provider dashboard and deciding that a duplicate call is acceptable,
@@ -204,6 +278,33 @@ You can restrict a canary to one provider or language with, for example,
 `--languages ZH`. Separate multiple provider names with commas and quote the value
 when it contains `Zhipu AI`. Provider and query selections are stored in the manifest
 and restored automatically by `resume`.
+
+Each provider defaults to a 60-request ceiling. A larger per-provider plan is refused
+unless its TOML ceiling is changed or `--allow-over-limit` is passed explicitly.
+
+### API response review
+
+Open the `API benchmark` Streamlit view and select an existing run. Collected answers
+are analyzed deterministically as they are saved:
+
+- target-company aliases are matched exactly, case-insensitively for Latin text;
+- competitors are matched only against `config/competitor_aliases.csv`;
+- positions are accepted only from a single clear numbered list;
+- citations come only from provider metadata or visible URLs;
+- each field records confidence, reason, and matched evidence in an immutable
+  `*-review.json` artifact.
+
+A result is `auto_reviewed` only when every review field is high confidence.
+Unrecognized list items, missing competitor configuration, ambiguous/restarting
+lists, and other uncertain cases are marked `needs_review`. The Streamlit view shows
+that queue by default, including the stored evidence. A reviewer can correct company
+mention, position, competitors, citations, and notes without changing the preserved
+answer text. Citation domains are recalculated from the reviewed URLs.
+
+The same view shows read-only artifact quality checks and offers a CSV quality report.
+Checks cover missing or altered evidence files, prompt/response hashes, query snapshot
+and run-manifest mismatches, malformed citations, duplicate results, and inconsistent
+mention/position values.
 
 ## Data quality
 
@@ -234,7 +335,9 @@ Filter the report by severity, platform, and language, or download it as CSV. Th
 - API benchmark configuration: `config/api_benchmark.toml`
 - API benchmark workbook: `data/GEO_API_Benchmark.xlsx`
 - Raw API evidence: `raw_api_responses/<run-id>/<provider>/`
+- Automated review evidence: `raw_api_responses/<run-id>/<provider>/*-review.json`
 - API runner log: `logs/api_runs/api_benchmark.log`
+- API UI worker state/output: `logs/api_runs/ui_job.json` and timestamped job logs
 
 These research artifacts, logs, backups, and `.env` are ignored by Git by default.
 
@@ -261,7 +364,12 @@ request.
   consumer web interfaces used in the manual benchmark.
 - Execution is intentionally sequential in version 0.2 for predictable spend and
   simple recovery.
-- Competitors and company position remain pending manual review; the runner does not
-  invent or heuristically rank them.
-- The Streamlit API view plans and monitors runs. Live execution stays in the CLI so
-  a browser refresh cannot interrupt or duplicate a long run.
+- Competitor detection is limited to configured aliases. Unknown organizations are
+  flagged for human review and are never invented or silently saved as competitors.
+- Position automation supports clear numbered lists only; tables, prose ordering,
+  and ambiguous multiple lists remain in the human-review queue.
+- There is no LLM review fallback. This keeps the first automated review auditable
+  and deterministic but leaves nuanced answers for a person.
+- API work runs locally in a detached process. Closing or restarting the Streamlit
+  page is safe, but shutting down the computer stops the worker; resume from the
+  workbook afterward.

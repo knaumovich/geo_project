@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import re
 from typing import Any
 
 import httpx
 
 from ..config import ProviderConfig
-from ..models import BenchmarkTask, ProviderResponse
+from ..models import BenchmarkTask, ConnectivityResult, ProviderResponse
 
 
 @dataclass
@@ -19,6 +20,8 @@ class ProviderError(RuntimeError):
     retryable: bool = False
     uncertain_delivery: bool = False
     status_code: int | None = None
+    response_body: Any | None = None
+    retry_after_seconds: float | None = None
 
     def __str__(self) -> str:
         return self.message
@@ -40,6 +43,15 @@ class Provider(ABC):
     @abstractmethod
     async def ask(self, task: BenchmarkTask) -> ProviderResponse:
         """Execute one non-streaming request."""
+
+    async def check_connectivity(self) -> ConnectivityResult:
+        """Validate credentials/model without generating a benchmark answer."""
+        return ConnectivityResult(
+            self.name,
+            self.config.model,
+            "unverified",
+            "This provider does not expose a non-generating connectivity check.",
+        )
 
 
 def object_to_dict(value: Any) -> dict[str, Any]:
@@ -70,6 +82,7 @@ def classify_exception(exc: Exception) -> ProviderError:
         status_code = getattr(response, "status_code", None)
     name = type(exc).__name__.casefold()
     message = str(exc) or type(exc).__name__
+    retry_after_seconds = _retry_after_seconds(exc, message)
     if status_code in {401, 403} or "authentication" in name or "permission" in name:
         return ProviderError(message, "authentication", False, False, status_code)
     normalized_message = message.casefold()
@@ -85,11 +98,30 @@ def classify_exception(exc: Exception) -> ProviderError:
         return ProviderError(message, "location_restricted", False, False, status_code)
     if status_code == 402 or any(
         marker in normalized_message
-        for marker in ("billing", "insufficient_quota", "insufficient quota", "payment", "credit balance")
+        for marker in (
+            "insufficient_quota",
+            "insufficient quota",
+            "credit balance",
+            "billing hard limit",
+            "billing_hard_limit",
+            "payment required",
+            "add credit",
+        )
     ):
         return ProviderError(message, "billing", False, False, status_code)
     if status_code == 429 or "ratelimit" in name or "rate limit" in message.casefold():
-        return ProviderError(message, "rate_limit", True, False, status_code)
+        return ProviderError(
+            message,
+            "rate_limit",
+            True,
+            False,
+            status_code,
+            retry_after_seconds=retry_after_seconds,
+        )
+    if any(
+        marker in normalized_message for marker in ("billing", "payment")
+    ):
+        return ProviderError(message, "billing", False, False, status_code)
     if isinstance(status_code, int) and status_code >= 500:
         return ProviderError(message, "server_error", True, False, status_code)
     if "timeout" in name or isinstance(exc, (TimeoutError, httpx.TimeoutException)):
@@ -99,6 +131,32 @@ def classify_exception(exc: Exception) -> ProviderError:
     if status_code in {400, 404, 409, 422}:
         return ProviderError(message, "invalid_request", False, False, status_code)
     return ProviderError(message, "provider_error", False, False, status_code)
+
+
+def _retry_after_seconds(exc: Exception, message: str) -> float | None:
+    explicit = getattr(exc, "retry_after_seconds", None)
+    try:
+        if explicit is not None and float(explicit) >= 0:
+            return float(explicit)
+    except (TypeError, ValueError):
+        pass
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        raw_header = headers.get("retry-after") or headers.get("Retry-After")
+        try:
+            if raw_header is not None and float(raw_header) >= 0:
+                return float(raw_header)
+        except (TypeError, ValueError):
+            pass
+    for pattern in (
+        r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*s",
+        r"retry after\s+([0-9]+(?:\.[0-9]+)?)\s*(?:s|seconds?)?",
+    ):
+        match = re.search(pattern, message, re.IGNORECASE)
+        if match:
+            return float(match.group(1))
+    return None
 
 
 async def post_json(
@@ -128,7 +186,12 @@ async def post_json(
             detail = raw
         error = RuntimeError(f"Provider HTTP {status}: {detail}")
         error.status_code = status  # type: ignore[attr-defined]
-        raise classify_exception(error)
+        retry_after = getattr(response, "headers", {}).get("retry-after")
+        if retry_after is not None:
+            error.retry_after_seconds = retry_after  # type: ignore[attr-defined]
+        classified = classify_exception(error)
+        classified.response_body = raw
+        raise classified
     if not isinstance(raw, dict):
         raise ProviderError(
             "Provider returned a JSON value that was not an object.",
@@ -136,6 +199,53 @@ async def post_json(
             False,
         )
     return raw
+
+
+async def get_json(
+    client: Any,
+    url: str,
+    headers: dict[str, str],
+) -> dict[str, Any]:
+    """GET JSON and apply the same stable error handling as provider POSTs."""
+    response = await client.get(url, headers=headers)
+    try:
+        raw = response.json()
+    except Exception as exc:
+        status = getattr(response, "status_code", None)
+        raise ProviderError(
+            "Provider returned a response that was not valid JSON.",
+            "response_parse_error",
+            bool(status and status >= 500),
+            False,
+            status,
+        ) from exc
+    status = getattr(response, "status_code", 200)
+    if status >= 400:
+        detail = (
+            raw.get("error") or raw.get("message") or raw
+            if isinstance(raw, dict)
+            else raw
+        )
+        error = RuntimeError(f"Provider HTTP {status}: {detail}")
+        error.status_code = status  # type: ignore[attr-defined]
+        retry_after = getattr(response, "headers", {}).get("retry-after")
+        if retry_after is not None:
+            error.retry_after_seconds = retry_after  # type: ignore[attr-defined]
+        classified = classify_exception(error)
+        classified.response_body = raw
+        raise classified
+    if not isinstance(raw, dict):
+        raise ProviderError(
+            "Provider returned a JSON value that was not an object.",
+            "response_parse_error",
+            False,
+        )
+    return raw
+
+
+def connectivity_failure(provider: str, model: str, error: ProviderError) -> ConnectivityResult:
+    status = "misconfigured" if error.error_class in {"authentication", "configuration"} else "unavailable"
+    return ConnectivityResult(provider, model, status, str(error))
 
 
 def answer_from_chat_completion(raw: dict[str, Any]) -> tuple[str, str]:

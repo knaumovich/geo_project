@@ -5,8 +5,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 import logging
+import re
 from datetime import date
+from pathlib import Path
 
 import streamlit as st
 
@@ -28,7 +31,23 @@ from utils import (
     store_screenshot,
 )
 from api_benchmark.config import BenchmarkConfigError, load_benchmark_config
+from api_benchmark.citations import domains_from_urls
+from api_benchmark.diagnostics import diagnose_attempts
 from api_benchmark.planner import PlanningError, build_run_plan
+from api_benchmark.quality import ApiQualityIssue, run_api_quality_checks
+from api_benchmark.ui_jobs import (
+    UiJobError,
+    clone_arguments,
+    connectivity_arguments,
+    provider_limit_violations,
+    refresh_ui_job,
+    resume_arguments,
+    review_arguments,
+    run_arguments,
+    start_ui_job,
+    tail_job_log,
+    unique_run_id,
+)
 from api_benchmark.workbook import ApiWorkbook, ApiWorkbookError
 
 
@@ -177,6 +196,19 @@ def _issues_csv(issues: list[QualityIssue]) -> str:
     return output.getvalue()
 
 
+def _api_issues_csv(issues: list[ApiQualityIssue]) -> str:
+    output = io.StringIO()
+    fieldnames = ["severity", "code", "run_id", "result_id", "provider", "message"]
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(issue.as_dict() for issue in issues)
+    return output.getvalue()
+
+
+def _review_list(value: str) -> list[str]:
+    return [item.strip() for item in re.split(r"[;\n]+", value) if item.strip()]
+
+
 def _show_data_quality(manager: ExcelManager, settings: Settings) -> None:
     st.subheader("Data quality")
     st.caption(
@@ -235,17 +267,103 @@ def _show_data_quality(manager: ExcelManager, settings: Settings) -> None:
     )
 
 
+@st.fragment(run_every="3s")
+def _show_api_job_monitor(config) -> None:
+    """Render process state while workbook-derived progress remains authoritative."""
+    try:
+        job = refresh_ui_job(config)
+    except UiJobError as exc:
+        st.error(str(exc))
+        return
+    if job is None:
+        return
+    with st.container(border=True):
+        st.markdown("**Background API job**")
+        identity, process, outcome = st.columns(3)
+        identity.metric("Action", job.action)
+        process.metric("Process", "Running" if job.active else "Finished")
+        outcome.metric(
+            "Exit code",
+            "—" if job.exit_code is None else str(job.exit_code),
+        )
+        if job.run_id:
+            st.caption(f"Run ID: {job.run_id}")
+            try:
+                ledger = ApiWorkbook(config.output_workbook)
+                if job.run_id in ledger.list_runs():
+                    status = ledger.status(job.run_id)
+                    planned = int(status["planned"])
+                    completed = int(status["completed"])
+                    st.progress(
+                        completed / planned if planned else 0.0,
+                        text=f"Responses saved: {completed} / {planned}",
+                    )
+                    progress_columns = st.columns(3)
+                    progress_columns[0].metric(
+                        "Failed attempts", status["failed_attempts"]
+                    )
+                    progress_columns[1].metric(
+                        "Uncertain attempts", status["uncertain_attempts"]
+                    )
+                    progress_columns[2].metric("Run state", status["status"])
+            except ApiWorkbookError as exc:
+                st.warning(str(exc))
+        if job.status == "completed":
+            st.success("The background operation finished successfully.")
+        elif job.status in {"failed", "failed_to_start", "interrupted"}:
+            st.error(job.message or "The background operation did not finish successfully.")
+        try:
+            output = tail_job_log(job)
+        except UiJobError as exc:
+            st.warning(str(exc))
+            output = ""
+        with st.expander("Background job output", expanded=not job.active):
+            st.code(output or "Waiting for output…", language=None)
+        if not job.active and st.button(
+            "Refresh run list", key=f"refresh_job_{job.job_id}"
+        ):
+            st.rerun(scope="app")
+
+
 def _show_api_benchmark() -> None:
     st.subheader("Automated API benchmark")
     st.caption(
-        "Plan and inspect the separate API experiment. Live calls run from the CLI so "
-        "they remain resumable if the Streamlit page refreshes."
+        "Plan, start, monitor, resume, and review the separate API experiment. "
+        "Long operations run in a local background worker and survive page refreshes."
     )
     try:
         config = load_benchmark_config()
     except BenchmarkConfigError as exc:
         st.error(str(exc))
         return
+
+    ledger = ApiWorkbook(config.output_workbook)
+    _show_api_job_monitor(config)
+    try:
+        current_job = refresh_ui_job(config)
+    except UiJobError as exc:
+        st.error(str(exc))
+        current_job = None
+    job_active = bool(current_job and current_job.active)
+    if job_active:
+        st.info(
+            "One background operation is active. Start and resume controls remain "
+            "locked until it finishes."
+        )
+
+    settings = load_settings()
+    try:
+        competitor_alias_count = CompetitorNormalizer.from_csv(
+            settings.competitor_aliases_path
+        ).mapping_count
+    except NormalizationError as exc:
+        st.error(str(exc))
+        return
+    if competitor_alias_count == 0:
+        st.warning(
+            "Competitor alias configuration is empty. API answers will still be "
+            "collected, but competitor checks will be routed to human review."
+        )
 
     query_options = [f"Q{number:02d}" for number in range(1, 31)]
     selected_queries = st.multiselect(
@@ -283,25 +401,61 @@ def _show_api_benchmark() -> None:
     st.markdown("**Provider configuration**")
     provider_rows = []
     missing_keys = []
-    for provider in config.providers:
-        if provider.name not in selected_providers:
-            continue
+    for provider in config.all_providers or config.providers:
         configured = bool(provider.api_key())
         provider_rows.append(
             {
                 "Provider": provider.name,
+                "Enabled": "Yes" if provider.enabled else "No",
                 "Model": provider.model,
                 "Search mode": provider.search_mode,
+                "Request ceiling": provider.max_requests_per_run,
                 "API key": "Configured" if configured else "Missing",
             }
         )
-        if not configured:
+        if provider.enabled and provider.name in selected_providers and not configured:
             missing_keys.append(provider.api_key_env)
     st.dataframe(provider_rows, hide_index=True, width="stretch")
     if missing_keys:
         st.warning(
             "Add these variables to .env before a live run: " + ", ".join(missing_keys)
         )
+    if not settings.all_company_aliases:
+        st.warning(
+            "Configure TARGET_COMPANY/COMPANY_ALIASES before starting API calls."
+        )
+
+    violations = provider_limit_violations(config, plan)
+    if violations:
+        st.warning("Provider request ceiling exceeded: " + "; ".join(violations))
+
+    st.markdown("**Preflight**")
+    if not missing_keys and settings.all_company_aliases:
+        st.success(
+            "Local preflight passed: source workbook, prompt plan, target aliases, "
+            "and selected API-key variables are available."
+        )
+    st.caption(
+        "Connectivity checks contact provider model/tokenizer endpoints but do not "
+        "generate benchmark answers or write result rows."
+    )
+    if st.button(
+        "Check selected provider connectivity",
+        disabled=job_active or bool(missing_keys) or not settings.all_company_aliases,
+        width="stretch",
+    ):
+        try:
+            start_ui_job(
+                config,
+                action="connectivity",
+                run_id="",
+                cli_arguments=connectivity_arguments(
+                    selected_queries, selected_providers, selected_languages
+                ),
+            )
+            st.rerun()
+        except UiJobError as exc:
+            st.error(str(exc))
 
     st.markdown("**Dry-run tasks**")
     st.dataframe(
@@ -319,38 +473,367 @@ def _show_api_benchmark() -> None:
         width="stretch",
     )
 
-    query_arg = ",".join(selected_queries)
-    provider_arg = ",".join(selected_providers)
-    language_arg = ",".join(selected_languages)
-    st.markdown("**Commands**")
-    st.code(
-        "python -m api_benchmark.cli plan "
-        f'--queries {query_arg} --providers "{provider_arg}" --languages {language_arg}',
-        language="bash",
+    st.markdown("**Start this plan**")
+    allow_over_limit = False
+    if violations:
+        allow_over_limit = st.checkbox(
+            "I explicitly approve exceeding the configured provider request ceiling",
+            key="api_allow_over_limit",
+        )
+    confirm_run = st.checkbox(
+        f"I confirm that this will send {plan.request_count} live API request(s) "
+        "and may consume quota or incur charges",
+        key="api_confirm_new_run",
     )
-    st.code(
-        "python -m api_benchmark.cli run --confirm "
-        f'--queries {query_arg} --providers "{provider_arg}" --languages {language_arg}',
-        language="bash",
+    start_blocked = (
+        job_active
+        or bool(missing_keys)
+        or not settings.all_company_aliases
+        or not confirm_run
+        or (bool(violations) and not allow_over_limit)
     )
-    st.caption(
-        "The run command uses provider quota and can incur charges if free limits are exceeded. "
-        "The plan command never sends a request "
-        "or creates the API workbook."
-    )
+    if st.button(
+        "Start API benchmark",
+        type="primary",
+        disabled=start_blocked,
+        width="stretch",
+    ):
+        try:
+            run_id = unique_run_id(config, ledger.list_runs())
+            start_ui_job(
+                config,
+                action="run",
+                run_id=run_id,
+                cli_arguments=run_arguments(
+                    run_id,
+                    selected_queries,
+                    selected_providers,
+                    selected_languages,
+                    allow_over_limit=allow_over_limit,
+                ),
+            )
+            st.session_state["api_started_run"] = run_id
+            st.rerun()
+        except (ApiWorkbookError, UiJobError) as exc:
+            st.error(str(exc))
 
-    ledger = ApiWorkbook(config.output_workbook)
+    with st.expander("CLI fallback"):
+        query_arg = ",".join(selected_queries)
+        provider_arg = ",".join(selected_providers)
+        language_arg = ",".join(selected_languages)
+        st.code(
+            "python -m api_benchmark.cli plan "
+            f'--queries {query_arg} --providers "{provider_arg}" '
+            f"--languages {language_arg}",
+            language="bash",
+        )
+
     try:
         run_ids = ledger.list_runs()
         if run_ids:
             st.divider()
             st.markdown("**Existing runs**")
             selected_run = st.selectbox("Run ID", list(reversed(run_ids)))
-            st.json(ledger.status(selected_run))
-            st.code(
-                f"python -m api_benchmark.cli resume --run-id {selected_run} --confirm",
-                language="bash",
+            run_status = ledger.status(selected_run)
+            review_progress = ledger.review_progress(selected_run)
+            run_status["review"] = review_progress
+            run_status["by_provider"] = ledger.provider_progress(selected_run)
+            st.json(run_status)
+            selection = ledger.run_selection(selected_run)
+            configured_by_name = {
+                provider.name: provider
+                for provider in (config.all_providers or config.providers)
+            }
+            disabled_run_providers = sorted(
+                provider
+                for provider in selection["providers"]
+                if provider not in {item.name for item in config.providers}
             )
+            missing_run_keys = sorted(
+                configured_by_name[provider].api_key_env
+                for provider in selection["providers"]
+                if provider in configured_by_name
+                and not configured_by_name[provider].api_key()
+            )
+            if disabled_run_providers:
+                st.warning(
+                    "Enable these providers in api_benchmark.toml before resuming: "
+                    + ", ".join(disabled_run_providers)
+                )
+            if missing_run_keys:
+                st.warning(
+                    "Keys required to resume this run are missing: "
+                    + ", ".join(missing_run_keys)
+                )
+            run_limit_violations = [
+                (
+                    f"{provider}: {values['planned']} planned, limit "
+                    f"{configured_by_name[provider].max_requests_per_run}"
+                )
+                for provider, values in run_status["by_provider"].items()
+                if provider in configured_by_name
+                and int(values["planned"])
+                > configured_by_name[provider].max_requests_per_run
+            ]
+            allow_existing_over_limit = False
+            if run_limit_violations:
+                st.warning(
+                    "This saved run exceeds current provider ceilings: "
+                    + "; ".join(run_limit_violations)
+                )
+                allow_existing_over_limit = st.checkbox(
+                    "I explicitly approve the ceiling override for this run operation",
+                    key=f"api_existing_over_limit_{selected_run}",
+                )
+
+            st.markdown("**Run operations**")
+            if str(run_status["status"]) != "completed":
+                retry_uncertain = st.checkbox(
+                    "Explicitly retry uncertain requests",
+                    help=(
+                        "Use only after checking the provider dashboard; an uncertain "
+                        "request may already have consumed quota."
+                    ),
+                    key=f"api_retry_uncertain_{selected_run}",
+                )
+                confirm_resume = st.checkbox(
+                    "I confirm that Resume may send additional live API requests",
+                    key=f"api_confirm_resume_{selected_run}",
+                )
+                if st.button(
+                    "Resume incomplete run",
+                    disabled=(
+                        job_active
+                        or not confirm_resume
+                        or bool(missing_run_keys)
+                        or bool(disabled_run_providers)
+                        or not settings.all_company_aliases
+                        or (
+                            bool(run_limit_violations)
+                            and not allow_existing_over_limit
+                        )
+                    ),
+                    width="stretch",
+                    key=f"api_resume_{selected_run}",
+                ):
+                    try:
+                        start_ui_job(
+                            config,
+                            action="resume",
+                            run_id=selected_run,
+                            cli_arguments=resume_arguments(
+                                selected_run,
+                                retry_uncertain=retry_uncertain,
+                                allow_over_limit=allow_existing_over_limit,
+                            ),
+                        )
+                        st.rerun()
+                    except UiJobError as exc:
+                        st.error(str(exc))
+
+                with st.expander("Clone remaining tasks into a fresh run"):
+                    include_uncertain = st.checkbox(
+                        "Include uncertain requests in the clone",
+                        key=f"api_clone_uncertain_{selected_run}",
+                    )
+                    confirm_clone = st.checkbox(
+                        "I confirm that the cloned run may send live API requests",
+                        key=f"api_confirm_clone_{selected_run}",
+                    )
+                    if st.button(
+                        "Clone and run remaining tasks",
+                        disabled=(
+                            job_active
+                            or not confirm_clone
+                            or bool(missing_run_keys)
+                            or bool(disabled_run_providers)
+                            or not settings.all_company_aliases
+                            or (
+                                bool(run_limit_violations)
+                                and not allow_existing_over_limit
+                            )
+                        ),
+                        width="stretch",
+                        key=f"api_clone_{selected_run}",
+                    ):
+                        try:
+                            new_run_id = unique_run_id(config, run_ids)
+                            start_ui_job(
+                                config,
+                                action="clone",
+                                run_id=new_run_id,
+                                cli_arguments=clone_arguments(
+                                    selected_run,
+                                    new_run_id,
+                                    include_uncertain=include_uncertain,
+                                    allow_over_limit=allow_existing_over_limit,
+                                ),
+                            )
+                            st.rerun()
+                        except UiJobError as exc:
+                            st.error(str(exc))
+
+            if st.button(
+                "Run deterministic review on pending answers",
+                disabled=job_active or not settings.all_company_aliases,
+                width="stretch",
+                key=f"api_auto_review_{selected_run}",
+                help="This does not contact any AI provider.",
+            ):
+                try:
+                    start_ui_job(
+                        config,
+                        action="review",
+                        run_id=selected_run,
+                        cli_arguments=review_arguments(selected_run),
+                    )
+                    st.rerun()
+                except UiJobError as exc:
+                    st.error(str(exc))
+
+            diagnostics = diagnose_attempts(ledger.attempt_rows(selected_run))
+            if diagnostics:
+                with st.expander("Attempt diagnostics"):
+                    st.dataframe(diagnostics, hide_index=True, width="stretch")
+            results = ledger.result_rows(selected_run)
+            if results:
+                st.markdown("**Review collected API responses**")
+                collected, automatic, human, pending = st.columns(4)
+                collected.metric("Collected", review_progress["collected"])
+                automatic.metric("Auto-reviewed", review_progress["auto_reviewed"])
+                human.metric("Human-reviewed", review_progress["human_reviewed"])
+                pending.metric("Needs review", review_progress["needs_review"])
+                pending_only = st.checkbox(
+                    "Show pending review only",
+                    value=True,
+                    key=f"api_pending_{selected_run}",
+                )
+                review_rows = [
+                    row
+                    for row in results
+                    if not pending_only
+                    or str(row.get("Review Status") or "")
+                    in {"", "pending", "needs_review"}
+                ]
+                if not review_rows:
+                    st.success("All collected responses in this run are reviewed.")
+                else:
+                    selected_result_id = st.selectbox(
+                        "API result",
+                        [str(row["Result ID"]) for row in review_rows],
+                        key=f"api_result_{selected_run}_{pending_only}",
+                    )
+                    row = next(
+                        item for item in review_rows
+                        if str(item["Result ID"]) == selected_result_id
+                    )
+                    st.caption(
+                        f"{row['Query ID']} · {row['Provider']} · {row['Language']} · "
+                        f"{row['Model']} · search={row['Search Mode']}"
+                    )
+                    review_status = str(row.get("Review Status") or "pending")
+                    review_confidence = str(row.get("Review Confidence") or "legacy")
+                    st.caption(
+                        f"Review: {review_status} · confidence={review_confidence} · "
+                        f"method={row.get('Review Method') or 'legacy'}"
+                    )
+                    st.markdown("**Exact prompt**")
+                    st.code(str(row.get("Prompt") or ""), language=None, wrap_lines=True)
+                    st.text_area(
+                        "Preserved API answer",
+                        value=str(row.get("Answer") or ""),
+                        height=260,
+                        disabled=True,
+                        key=f"api_answer_{selected_result_id}",
+                    )
+                    evidence_value = str(row.get("Review Evidence Path") or "").strip()
+                    if evidence_value:
+                        evidence_path = Path(evidence_value)
+                        if not evidence_path.is_absolute():
+                            evidence_path = config.config_path.parent.parent / evidence_path
+                        with st.expander("Deterministic review evidence"):
+                            try:
+                                evidence_payload = json.loads(
+                                    evidence_path.read_text(encoding="utf-8")
+                                )
+                                st.json(evidence_payload.get("review", evidence_payload))
+                            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                                st.warning(f"Could not read review evidence: {exc}")
+                    with st.form(f"api_review_form_{selected_result_id}"):
+                        current_mention = str(row.get("Company Mentioned?") or "No")
+                        mentioned = st.radio(
+                            "Company mentioned",
+                            ["Yes", "No"],
+                            index=0 if current_mention == "Yes" else 1,
+                            horizontal=True,
+                        )
+                        current_position = str(row.get("Position") or "")
+                        if current_position not in POSITION_OPTIONS:
+                            current_position = "Mention only" if mentioned == "Yes" else "N/A"
+                        position = st.selectbox(
+                            "Company position",
+                            POSITION_OPTIONS,
+                            index=POSITION_OPTIONS.index(current_position),
+                        )
+                        competitors = st.text_area(
+                            "Competitors",
+                            value=str(row.get("Competitors") or "").replace("; ", "\n"),
+                        )
+                        citations = st.text_area(
+                            "Citations / URLs",
+                            value=str(row.get("Citations") or "").replace("; ", "\n"),
+                        )
+                        notes = st.text_area(
+                            "Review notes", value=str(row.get("Review Notes") or "")
+                        )
+                        submitted = st.form_submit_button("Save review & next", type="primary")
+                    if submitted:
+                        try:
+                            citation_urls = _review_list(citations)
+                            ledger.update_result_review(
+                                selected_run,
+                                selected_result_id,
+                                company_mentioned=mentioned,
+                                position=position,
+                                competitors="; ".join(_review_list(competitors)),
+                                citations="; ".join(citation_urls),
+                                citation_domains="; ".join(domains_from_urls(citation_urls)),
+                                notes=notes.strip(),
+                            )
+                            st.success(f"Reviewed {selected_result_id}.")
+                            st.rerun()
+                        except ApiWorkbookError as exc:
+                            st.error(str(exc))
+
+                st.markdown("**API data quality**")
+                quality_issues = run_api_quality_checks(
+                    ledger, config.config_path.parent.parent, selected_run
+                )
+                quality_columns = st.columns(3)
+                quality_columns[0].metric(
+                    "Errors", sum(issue.severity == "error" for issue in quality_issues)
+                )
+                quality_columns[1].metric(
+                    "Warnings", sum(issue.severity == "warning" for issue in quality_issues)
+                )
+                quality_columns[2].metric(
+                    "Information", sum(issue.severity == "info" for issue in quality_issues)
+                )
+                if quality_issues:
+                    with st.expander("Show quality issues"):
+                        st.dataframe(
+                            [issue.as_dict() for issue in quality_issues],
+                            hide_index=True,
+                            width="stretch",
+                        )
+                else:
+                    st.success("No API workbook or artifact integrity issues found.")
+                st.download_button(
+                    "Download API quality report CSV",
+                    data=_api_issues_csv(quality_issues),
+                    file_name=f"{selected_run}-quality.csv",
+                    mime="text/csv",
+                )
         else:
             st.info("No API run ledger exists yet. A confirmed CLI run creates it.")
     except ApiWorkbookError as exc:

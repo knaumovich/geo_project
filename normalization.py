@@ -89,6 +89,16 @@ class CompetitorNormalizer:
     def mapping_count(self) -> int:
         return len(self._aliases)
 
+    @property
+    def alias_mappings(self) -> tuple[tuple[str, str], ...]:
+        """Return normalized alias/canonical pairs for deterministic scanning.
+
+        The normalizer remains the single source of truth for the configured
+        competitor vocabulary.  Callers must treat these values as exact
+        configured aliases; they are not suggestions inferred from an answer.
+        """
+        return tuple(self._aliases.items())
+
     def normalize(self, name: str) -> tuple[str, bool]:
         cleaned = " ".join(unicodedata.normalize("NFKC", name).split())
         canonical = self._aliases.get(_comparison_key(cleaned), cleaned)

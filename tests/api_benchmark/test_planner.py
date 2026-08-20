@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
+from openpyxl import load_workbook
 
 from api_benchmark.config import BenchmarkConfig, ProviderConfig
-from api_benchmark.planner import PlanningError, build_run_plan
+from api_benchmark.planner import (
+    PlanningError,
+    build_clone_incomplete_plan,
+    build_run_plan,
+)
+from api_benchmark.workbook import ApiWorkbook
 
 
 def make_config(tmp_path: Path, workbook_path: Path, max_requests: int = 180):
@@ -103,3 +110,50 @@ def test_unknown_query_and_request_ceiling_are_rejected(tmp_path, workbook_path)
         build_run_plan(config, run_id="RUN", query_ids={"Q99"})
     with pytest.raises(PlanningError, match="above max_requests"):
         build_run_plan(config, run_id="RUN", query_ids={"Q01"})
+
+
+def test_clone_incomplete_omits_successful_task(tmp_path, workbook_path):
+    config = make_config(tmp_path, workbook_path)
+    source = build_run_plan(
+        config, run_id="SOURCE", query_ids={"Q01"}, languages={"EN"}
+    )
+    ledger = ApiWorkbook(config.output_workbook)
+    ledger.prepare_run(source, config.providers)
+    workbook = load_workbook(config.output_workbook)
+    try:
+        sheet = workbook["02_API_Results"]
+        headers = {cell.value: cell.column for cell in sheet[1]}
+        row = sheet.max_row + 1
+        successful = next(task for task in source.tasks if task.provider == "Zhipu AI")
+        values = {
+            "Run ID": "SOURCE",
+            "Result ID": successful.result_id,
+            "Query ID": successful.query_id,
+            "Provider": successful.provider,
+            "Language": successful.language,
+            "Replicate": successful.replicate,
+        }
+        for header, value in values.items():
+            sheet.cell(row, headers[header]).value = value
+        workbook.save(config.output_workbook)
+    finally:
+        workbook.close()
+
+    clone = build_clone_incomplete_plan(
+        config, ledger, "SOURCE", "CLONE"
+    )
+
+    assert clone.request_count == 2
+    assert {task.provider for task in clone.tasks} == {"Groq", "Gemini"}
+    assert all(task.run_id == "CLONE" for task in clone.tasks)
+
+    without_gemini = replace(
+        config,
+        providers=tuple(
+            provider for provider in config.providers if provider.name != "Gemini"
+        ),
+    )
+    limited_clone = build_clone_incomplete_plan(
+        without_gemini, ledger, "SOURCE", "CLONE-WITH-DISABLED"
+    )
+    assert [task.provider for task in limited_clone.tasks] == ["Groq"]

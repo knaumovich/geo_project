@@ -34,6 +34,10 @@ class ProviderConfig:
     def api_key(self) -> str:
         return os.getenv(self.api_key_env, "").strip()
 
+    @property
+    def max_requests_per_run(self) -> int:
+        return int(self.extra.get("max_requests_per_run", 60))
+
 
 @dataclass(frozen=True)
 class BenchmarkConfig:
@@ -50,6 +54,7 @@ class BenchmarkConfig:
     retry_base_seconds: float
     retry_max_seconds: float
     circuit_breaker_failures: int
+    all_providers: tuple[ProviderConfig, ...] = ()
 
     def provider(self, name: str) -> ProviderConfig:
         for provider in self.providers:
@@ -138,6 +143,10 @@ def load_benchmark_config(path: Path | None = None) -> BenchmarkConfig:
             raise BenchmarkConfigError(
                 f"{provider.name} search_mode must be 'none' or 'native'."
             )
+        if provider.max_requests_per_run < 1:
+            raise BenchmarkConfigError(
+                f"{provider.name} max_requests_per_run must be at least 1."
+            )
 
     return BenchmarkConfig(
         config_path=config_path,
@@ -155,4 +164,5 @@ def load_benchmark_config(path: Path | None = None) -> BenchmarkConfig:
         retry_base_seconds=float(run.get("retry_base_seconds", 2)),
         retry_max_seconds=float(run.get("retry_max_seconds", 30)),
         circuit_breaker_failures=int(run.get("circuit_breaker_failures", 5)),
+        all_providers=tuple(provider_configs),
     )

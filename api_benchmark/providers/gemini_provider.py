@@ -8,8 +8,15 @@ import httpx
 
 from ..citations import extract_citation_urls
 from ..config import ProviderConfig
-from ..models import BenchmarkTask, ProviderResponse
-from .base import Provider, ProviderError, classify_exception, post_json
+from ..models import BenchmarkTask, ConnectivityResult, ProviderResponse
+from .base import (
+    Provider,
+    ProviderError,
+    classify_exception,
+    connectivity_failure,
+    get_json,
+    post_json,
+)
 
 
 def _gemini_answer(raw: dict[str, Any]) -> str:
@@ -51,6 +58,19 @@ class GeminiProvider(Provider):
                 "max_output_tokens": int(max_output_tokens)
             }
         return payload
+
+    async def check_connectivity(self) -> ConnectivityResult:
+        try:
+            await get_json(
+                self.client,
+                f"{self.config.base_url.rstrip('/')}/models/{self.config.model}",
+                {"x-goog-api-key": self.config.api_key()},
+            )
+            return ConnectivityResult(
+                self.name, self.config.model, "ready", "Credentials, region, and model are available."
+            )
+        except Exception as exc:
+            return connectivity_failure(self.name, self.config.model, classify_exception(exc))
 
     async def ask(self, task: BenchmarkTask) -> ProviderResponse:
         try:

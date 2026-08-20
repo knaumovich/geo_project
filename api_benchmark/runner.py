@@ -5,23 +5,22 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from response_parser import detect_company_mention
-
-from .citations import domains_from_urls
 from .config import BenchmarkConfig
 from .models import AttemptRecord, ResultRecord, RunPlan
 from .providers.base import Provider, ProviderError, classify_exception
+from .review import AutomatedReview, AutomatedReviewEngine, FieldAssessment
 from .retry import CircuitBreaker, RetryPolicy
-from .storage import ArtifactStore
+from .storage import ArtifactStore, ArtifactStoreError
 from .workbook import ApiWorkbook
 
 
 LOGGER = logging.getLogger("geo_api_benchmark")
-ProgressCallback = Callable[[str, int, int], None]
+ProgressCallback = Callable[[str, int, int, str], None]
 
 
 def _relative(path: Path, base: Path) -> str:
@@ -45,11 +44,13 @@ class BenchmarkRunner:
         config: BenchmarkConfig,
         providers: dict[str, Provider],
         company_aliases: tuple[str, ...] = (),
+        review_engine: AutomatedReviewEngine | None = None,
         sleep: Callable[[float], object] = asyncio.sleep,
     ):
         self.config = config
         self.providers = providers
         self.company_aliases = company_aliases
+        self.review_engine = review_engine or AutomatedReviewEngine(company_aliases)
         self.sleep = sleep
         self.workbook = ApiWorkbook(config.output_workbook)
         self.store = ArtifactStore(config.raw_dir)
@@ -69,7 +70,7 @@ class BenchmarkRunner:
         for index, task in enumerate(plan.tasks, start=1):
             if task.result_id in completed:
                 if progress:
-                    progress(task.result_id, index, total)
+                    progress(task.result_id, index, total, "already_complete")
                 continue
             if task.result_id in uncertain and not retry_uncertain:
                 LOGGER.warning(
@@ -77,7 +78,7 @@ class BenchmarkRunner:
                     task.result_id,
                 )
                 if progress:
-                    progress(task.result_id, index, total)
+                    progress(task.result_id, index, total, "uncertain_quarantined")
                 continue
             provider = self.providers.get(task.provider)
             if provider is None:
@@ -87,7 +88,13 @@ class BenchmarkRunner:
                     False,
                 )
             if self.breaker.is_open(task.provider):
-                LOGGER.error("Circuit breaker open for %s", task.provider)
+                LOGGER.error(
+                    "Circuit breaker open for %s; skipped %s",
+                    task.provider,
+                    task.result_id,
+                )
+                if progress:
+                    progress(task.result_id, index, total, "circuit_open_skipped")
                 continue
             provider_config = self.config.provider(task.provider)
             policy = RetryPolicy(
@@ -95,16 +102,18 @@ class BenchmarkRunner:
                 base_seconds=self.config.retry_base_seconds,
                 max_seconds=self.config.retry_max_seconds,
             )
-            await self._run_task(task, provider, policy)
+            outcome = await self._run_task(task, provider, policy)
             completed = self.workbook.completed_result_ids(plan.run_id)
             if progress:
-                progress(task.result_id, index, total)
+                progress(task.result_id, index, total, outcome)
         completed = self.workbook.completed_result_ids(plan.run_id)
         status = "completed" if len(completed) == total else "partial"
         return self.workbook.update_manifest(plan.run_id, status)
 
-    async def _run_task(self, task, provider: Provider, policy: RetryPolicy) -> None:
+    async def _run_task(self, task, provider: Provider, policy: RetryPolicy) -> str:
         attempt = self.workbook.next_attempt_number(task.result_id)
+        if attempt > policy.max_attempts:
+            return "attempts_exhausted"
         while attempt <= policy.max_attempts:
             request_payload = provider.request_payload(task)
             request_envelope = {
@@ -134,11 +143,39 @@ class BenchmarkRunner:
                 answer_relative = _relative(
                     answer_path, self.config.config_path.parent.parent
                 )
-                citation_urls = list(response.citations)
-                domains = domains_from_urls(citation_urls)
-                mentioned = detect_company_mention(
-                    response.answer, self.company_aliases
-                )
+                review = self._review_response(response.answer, response.citations)
+                review_path = ""
+                try:
+                    stored_review_path = self.store.write_json(
+                        task,
+                        "review",
+                        attempt,
+                        {
+                            "run_id": task.run_id,
+                            "result_id": task.result_id,
+                            "provider": task.provider,
+                            "language": task.language,
+                            "review": review.as_dict(),
+                        },
+                    )
+                    review_path = _relative(
+                        stored_review_path, self.config.config_path.parent.parent
+                    )
+                except ArtifactStoreError as exc:
+                    LOGGER.exception(
+                        "Could not preserve review evidence for %s: %s",
+                        task.result_id,
+                        exc,
+                    )
+                    review = replace(
+                        review,
+                        overall_confidence="low",
+                        review_status="needs_review",
+                        review_reasons=review.review_reasons
+                        + (
+                            "The deterministic review evidence artifact could not be stored.",
+                        ),
+                    )
                 usage = response.usage
                 result = ResultRecord(
                     run_id=task.run_id,
@@ -154,12 +191,12 @@ class BenchmarkRunner:
                     prompt=task.prompt,
                     prompt_sha256=task.prompt_sha256,
                     answer=response.answer,
-                    company_mentioned=mentioned,
-                    position="N/A" if mentioned == "No" else "",
-                    competitors="",
-                    citations="; ".join(citation_urls),
-                    citation_domains="; ".join(domains),
-                    review_status="pending",
+                    company_mentioned=review.company_mentioned,
+                    position=review.position_value,
+                    competitors="; ".join(review.competitor_names),
+                    citations="; ".join(review.citation_urls),
+                    citation_domains="; ".join(review.citation_domains),
+                    review_status=review.review_status,
                     started_at=started,
                     completed_at=finished,
                     latency_ms=max(0, int((finished - started).total_seconds() * 1000)),
@@ -172,6 +209,9 @@ class BenchmarkRunner:
                     response_path=response_path,
                     answer_path=answer_relative,
                     response_sha256=hashlib.sha256(raw_path.read_bytes()).hexdigest(),
+                    review_method=review.analyzer_version,
+                    review_confidence=review.overall_confidence,
+                    review_evidence_path=review_path,
                 )
                 self.workbook.append_result(result)
                 self.workbook.append_attempt(
@@ -191,11 +231,38 @@ class BenchmarkRunner:
                 )
                 self.breaker.record_success(task.provider)
                 LOGGER.info("API result saved: %s", task.result_id)
-                return
+                return "saved"
             except Exception as exc:
                 finished = datetime.now(timezone.utc)
                 error = classify_exception(exc)
                 status = "uncertain" if error.uncertain_delivery else "failed"
+                if error.response_body is not None:
+                    try:
+                        error_path = self.store.write_json(
+                            task,
+                            "error",
+                            attempt,
+                            {
+                                "run_id": task.run_id,
+                                "result_id": task.result_id,
+                                "provider": task.provider,
+                                "attempt": attempt,
+                                "status_code": error.status_code,
+                                "error_class": error.error_class,
+                                "message": error.message,
+                                "retry_after_seconds": error.retry_after_seconds,
+                                "provider_response": error.response_body,
+                            },
+                        )
+                        response_path = _relative(
+                            error_path, self.config.config_path.parent.parent
+                        )
+                    except ArtifactStoreError as artifact_exc:
+                        LOGGER.exception(
+                            "Could not preserve provider error response for %s: %s",
+                            task.result_id,
+                            artifact_exc,
+                        )
                 self.workbook.append_attempt(
                     AttemptRecord(
                         attempt_id=f"{task.result_id}-A{attempt:02d}",
@@ -234,9 +301,45 @@ class BenchmarkRunner:
                     or attempt >= policy.max_attempts
                     or self.breaker.is_open(task.provider)
                 ):
-                    return
-                await self.sleep(policy.delay(attempt))
+                    if error.uncertain_delivery:
+                        return "uncertain"
+                    if self.breaker.is_open(task.provider):
+                        return "circuit_open_after_failure"
+                    if attempt >= policy.max_attempts:
+                        return "attempts_exhausted"
+                    return "failed_nonretryable"
+                await self.sleep(
+                    policy.delay(
+                        attempt,
+                        retry_after_seconds=error.retry_after_seconds,
+                    )
+                )
                 attempt += 1
+        return "attempts_exhausted"
+
+    def _review_response(self, answer: str, citations: tuple[str, ...]) -> AutomatedReview:
+        try:
+            return self.review_engine.analyze(answer, citations)
+        except Exception as exc:
+            LOGGER.exception("Deterministic response review failed: %s", exc)
+            return self._failed_review(
+                "The deterministic analyzer failed; all review fields require human confirmation."
+            )
+
+    @staticmethod
+    def _failed_review(reason: str) -> AutomatedReview:
+        unavailable = FieldAssessment((), "low", reason)
+        return AutomatedReview(
+            company=FieldAssessment("No", "low", reason),
+            position=FieldAssessment("N/A", "low", reason),
+            competitors=unavailable,
+            citations=unavailable,
+            citation_domains=(),
+            unknown_candidates=(),
+            overall_confidence="low",
+            review_status="needs_review",
+            review_reasons=(reason,),
+        )
 
 
 def configure_api_logging(log_dir: Path) -> None:

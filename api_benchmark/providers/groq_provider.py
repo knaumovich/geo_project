@@ -8,8 +8,16 @@ import httpx
 
 from ..citations import extract_citation_urls
 from ..config import ProviderConfig
-from ..models import BenchmarkTask, ProviderResponse
-from .base import Provider, ProviderError, answer_from_chat_completion, classify_exception, post_json
+from ..models import BenchmarkTask, ConnectivityResult, ProviderResponse
+from .base import (
+    Provider,
+    ProviderError,
+    answer_from_chat_completion,
+    classify_exception,
+    connectivity_failure,
+    get_json,
+    post_json,
+)
 
 
 class GroqProvider(Provider):
@@ -34,6 +42,34 @@ class GroqProvider(Provider):
         if max_output_tokens:
             payload["max_tokens"] = int(max_output_tokens)
         return payload
+
+    async def check_connectivity(self) -> ConnectivityResult:
+        try:
+            raw = await get_json(
+                self.client,
+                f"{self.config.base_url.rstrip('/')}/models",
+                {
+                    "Authorization": f"Bearer {self.config.api_key()}",
+                    "Content-Type": "application/json",
+                },
+            )
+            available = {
+                str(item.get("id"))
+                for item in raw.get("data", [])
+                if isinstance(item, dict) and item.get("id")
+            }
+            if self.config.model not in available:
+                return ConnectivityResult(
+                    self.name,
+                    self.config.model,
+                    "unavailable",
+                    "Credentials worked, but the configured model is not in the account model catalog.",
+                )
+            return ConnectivityResult(
+                self.name, self.config.model, "ready", "Credentials and model are available."
+            )
+        except Exception as exc:
+            return connectivity_failure(self.name, self.config.model, classify_exception(exc))
 
     async def ask(self, task: BenchmarkTask) -> ProviderResponse:
         try:

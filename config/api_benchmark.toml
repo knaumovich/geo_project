@@ -22,6 +22,7 @@ base_url = "https://api.groq.com/openai/v1"
 search_mode = "none"
 timeout_seconds = 120
 max_attempts = 3
+max_requests_per_run = 60
 max_output_tokens = 4096
 
 [providers.gemini]
@@ -32,6 +33,7 @@ base_url = "https://generativelanguage.googleapis.com/v1beta"
 search_mode = "native"
 timeout_seconds = 120
 max_attempts = 3
+max_requests_per_run = 60
 max_output_tokens = 4096
 
 [providers.zhipu_ai]
@@ -42,6 +44,7 @@ base_url = "https://open.bigmodel.cn/api/paas/v4"
 search_mode = "none"
 timeout_seconds = 120
 max_attempts = 3
+max_requests_per_run = 60
 thinking = "disabled"
 search_engine = "search_std"
 max_output_tokens = 4096

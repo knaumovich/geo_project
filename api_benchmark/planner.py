@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -133,3 +134,61 @@ def build_run_plan(
         query_snapshot=snapshot,
         tasks=tuple(tasks),
     )
+
+
+def task_dimension_key(task: BenchmarkTask) -> str:
+    return f"{task.query_id}|{task.provider}|{task.language}|{task.replicate}"
+
+
+def filter_plan_tasks(plan: RunPlan, task_keys: set[str]) -> RunPlan:
+    tasks = tuple(task for task in plan.tasks if task_dimension_key(task) in task_keys)
+    if not tasks:
+        raise PlanningError("No tasks remain after applying the saved task matrix.")
+    return replace(plan, tasks=tasks)
+
+
+def build_clone_incomplete_plan(
+    config: BenchmarkConfig,
+    workbook,
+    source_run_id: str,
+    new_run_id: str,
+    *,
+    include_uncertain: bool = False,
+) -> RunPlan:
+    if source_run_id == new_run_id:
+        raise PlanningError("The cloned run must use a different run ID.")
+    selection = workbook.run_selection(source_run_id)
+    enabled_provider_names = {provider.name for provider in config.providers}
+    eligible_providers = selection["providers"] & enabled_provider_names
+    if not eligible_providers:
+        raise PlanningError(
+            "None of the source run providers are enabled in the current configuration."
+        )
+    source_plan = build_run_plan(
+        config,
+        run_id=source_run_id,
+        query_ids=selection["queries"],
+        provider_names=eligible_providers,
+        languages=selection["languages"],
+    )
+    saved_matrix = set(workbook.task_matrix(source_run_id))
+    if saved_matrix:
+        source_plan = filter_plan_tasks(source_plan, saved_matrix)
+    completed = workbook.completed_task_keys(source_run_id)
+    uncertain_ids = workbook.uncertain_result_ids(source_run_id)
+    remaining_keys = {
+        task_dimension_key(task)
+        for task in source_plan.tasks
+        if task_dimension_key(task) not in completed
+        and (include_uncertain or task.result_id not in uncertain_ids)
+    }
+    if not remaining_keys:
+        raise PlanningError("The source run has no eligible incomplete tasks to clone.")
+    new_plan = build_run_plan(
+        config,
+        run_id=new_run_id,
+        query_ids=selection["queries"],
+        provider_names=eligible_providers,
+        languages=selection["languages"],
+    )
+    return filter_plan_tasks(new_plan, remaining_keys)
